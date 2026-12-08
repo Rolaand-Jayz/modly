@@ -184,7 +184,7 @@ export function ModelLibraryModal({ onClose }: { onClose: () => void }): JSX.Ele
     if (finished) void refresh()
   }, [downloads, refresh])
 
-  // VRAM is only known on NVIDIA (nvidia-smi); without it there is no fit verdict
+  // VRAM is known on NVIDIA (nvidia-smi) and on AMD under Linux (amdgpu); without it there is no fit verdict
   // to show or filter on.
   const vramGb = status?.vram_gb ?? null
 

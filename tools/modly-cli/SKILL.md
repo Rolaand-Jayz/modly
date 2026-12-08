@@ -169,13 +169,19 @@ Pass `relative_path` to the next command. A failed run exits 1 with `code: "PROC
 
 **Retrying safely.** A run belongs to Modly, not to the command that started it, so it keeps going if your call is cut off. Give every run you start your own id with `--request-key <id>`. If the call ends before you see the answer, run the same command again with the same key: you get the run that is already going (`status.reused: true`), not a second one. Use a new key for a new request; the same key with a different process is refused with HTTP 409.
 
-**Keep single waits short.** Several agent hosts end a tool call after 60 seconds. For anything that may take longer, start it with `--no-wait` (or `--timeout 40`) and pick it up with `process-run wait <run_id> --timeout 40`, repeating until the status is `done`, `error` or `cancelled`.
+**Keep single waits short.** Several agent hosts end a tool call after 60 seconds. For anything that may take longer, start it with `--no-wait` (or `--timeout 40`) and pick it up with `process-run wait <run_id> --timeout 40`, repeating until the status is `done`, `error`, `cancelled` or `interrupted`.
+
+**Runs are kept.** The last 500 runs are stored in the workspace and survive a restart of Modly. `process-run list [--status <status>] [--limit N]` shows them newest first, so a lost `run_id` can be found again, and a `--request-key` is still recognised after a restart. A run that was going when Modly stopped has the status `interrupted`: nothing will finish it, so start it again with a new key.
+
+**When a run fails.** A failed run has `error` (the message) and `error_detail` with `code`, `message` and `hint`; the CLI prints the same object as `detail`. Branch on the code, not on the wording: `needs_download` (ask the user, then repeat with `--install`), `not_found`, `wrong_type`, `invalid_input`, `request_key_conflict`, `ffmpeg_missing`, `ffmpeg_failed`, `generation_failed`, `interrupted`, `failed`.
+
+**Check the machine first.** `system status` reports GPU memory (total, used and free, for NVIDIA and for AMD on Linux), the runs in progress and the loaded models. Compare a model's `vram_gb` in the catalog with `gpu.primary.available_gb` before starting it; filling the GPU can stall the whole desktop.
 
 **How inputs are read.** `capability list` returns `input_conventions`: what `path`, `text`, `params`, `mesh_path`, `collection` and `install` mean for each kind of process. Read it once instead of guessing field names.
 
 Encoding uses the GPU when it works (VAAPI on Linux, AMF on Windows) and software x264 otherwise; `status.details.encoder` says which one ran. Force one with `--set encoder=libx264`.
 
-`image remove-background` needs a one-time download of about 250 MB. Without `--install` it stops and says so; ask the user, then run it again with `--install`.
+`image remove-background` needs a one-time download of about 250 MB. Without `--install` it stops and says so; ask the user, then run it again with `--install`. The same holds for a model the catalog lists with `downloaded: false`: `run model/<id>` is refused with the code `needs_download` until you pass `--install`, because starting it downloads the model's weights.
 
 JavaScript process extensions only run inside the app: `run` answers with that reason, and they belong in a workflow instead. `capability list` marks each extension `headless: true` or `false`.
 
@@ -218,7 +224,9 @@ python tools/modly-cli/agent.py --compact video to-gif Videos/shaky-stabilized-<
 
 ## MCP Server
 
-`api/mcp_server.py` offers the same surface to MCP clients over stdio: `modly_catalog`, `modly_list_assets`, `modly_import_file`, `modly_run`, `modly_run_status`, `modly_cancel_run`, and one tool per operation built from the running app's catalog (`modly_video_trim`, `modly_image_crop`, `modly_mesh_prepare_for_web`, ...). Tool results are the same run JSON as above. Every run tool takes `request_key` (same meaning as `--request-key`) and `wait_seconds`, which is capped at 45: a longer run answers with `status: running`, its `run_id` and a hint to call `modly_run_status`.
+`api/mcp_server.py` offers the same surface to MCP clients over stdio: `modly_catalog`, `modly_list_assets`, `modly_import_file`, `modly_run`, `modly_run_status`, `modly_cancel_run`, and one tool per operation built from the running app's catalog (`modly_video_trim`, `modly_image_crop`, `modly_mesh_prepare_for_web`, ...). Tool results are the same run JSON as above. Every run tool takes `request_key` (same meaning as `--request-key`) and `wait_seconds`, which is capped at 45: a longer run answers with `status: running`, its `run_id` and a hint to call `modly_run_status`. `modly_list_runs` and `modly_system_status` match `process-run list` and `system status`. A refused request comes back as `{status: "refused", http_status, error: {code, message, hint}}`.
+
+Hosts that load every tool up front can shorten the list with the `MODLY_MCP_OP_TOOLS` environment variable: `off` drops the per-operation tools (every operation stays reachable through `modly_catalog` and `modly_run`), and a list such as `video,image` keeps only those families. Unset, all of them are listed.
 
 ## Model Selection
 

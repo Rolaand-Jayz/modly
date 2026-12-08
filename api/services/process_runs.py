@@ -12,6 +12,11 @@ A process id names what to run:
 Ops and process extensions run one at a time on a single worker, in the order
 they were started. Model runs go to the generation queue, which already runs
 one model at a time.
+
+Live runs are held in memory. Each run is also written to
+``services.process_run_store`` when it is created, starts and ends, so it can be
+read (and its request_key recognised) after the API restarts. A run that was
+still going when the API stopped reads as ``interrupted``.
 """
 
 import asyncio
@@ -27,10 +32,11 @@ from typing import Any, Optional
 from fastapi import HTTPException
 
 import services.generator_registry as registry
+from services.process_run_store import process_run_store
 from services.workspace_files import WorkspacePathError, describe_file, resolve_workspace_path
 
 RUN_TTL_SECONDS = 1800
-TERMINAL = ("done", "error", "cancelled")
+TERMINAL = ("done", "error", "cancelled", "interrupted")
 # What the app itself sends for a text-only model: a 1x1 transparent PNG.
 PLACEHOLDER_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -44,11 +50,23 @@ _start_lock = threading.Lock()
 MAX_REQUEST_KEY_LENGTH = 200
 
 
+_STATUS_CODES = {400: "invalid_input", 403: "forbidden", 404: "not_found", 409: "conflict"}
+_EXCEPTION_CODES = {
+    "FfmpegUnavailableError": ("ffmpeg_missing", "Install ffmpeg, or set MODLY_FFMPEG and MODLY_FFPROBE to their paths."),
+    "FfmpegError": ("ffmpeg_failed", None),
+}
+
+
 class ProcessRunError(ValueError):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, code: Optional[str] = None, hint: Optional[str] = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code or _STATUS_CODES.get(status, "failed")
+        self.hint = hint
+
+    def detail(self) -> dict[str, Any]:
+        return {"code": self.code, "message": self.message, "hint": self.hint}
 
 
 @dataclass
@@ -62,6 +80,8 @@ class ProcessRun:
     details: dict[str, Any] = field(default_factory=dict)
     next: list[Any] = field(default_factory=list)
     error: Optional[str] = None
+    # The same failure for a program to branch on: {code, message, hint}.
+    error_detail: Optional[dict[str, Any]] = None
     created_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
     generation_job_id: Optional[str] = None
@@ -77,9 +97,12 @@ class ProcessRun:
             "progress": self.progress,
             "step": self.step,
             "output": self.output,
+            # Every file the run produced, the main one first. `output` is outputs[0].
+            "outputs": [{"name": "result", **self.output}] if self.output else [],
             "details": self.details,
             "next": self.next,
             "error": self.error,
+            "error_detail": self.error_detail,
             "created_at": round(self.created_at, 3),
             "finished_at": round(self.finished_at, 3) if self.finished_at else None,
         }
@@ -106,12 +129,20 @@ def _request_key(raw: Any) -> Optional[str]:
     return raw.strip()
 
 
-def _finish(run: ProcessRun, status: str, error: Optional[str] = None) -> None:
+def _persist(run: ProcessRun) -> None:
+    process_run_store.save(run.public())
+
+
+def _finish(run: ProcessRun, status: str, error: Optional[str] = None,
+            detail: Optional[dict[str, Any]] = None) -> None:
     run.status = status
     run.error = error
+    if error is not None:
+        run.error_detail = detail or {"code": "failed", "message": error, "hint": None}
     run.finished_at = time.time()
     if status == "done":
         run.progress = 100
+    _persist(run)
 
 
 def _error_text(exc: BaseException) -> str:
@@ -121,6 +152,39 @@ def _error_text(exc: BaseException) -> str:
             return str(detail.get("message") or detail)
         return str(detail)
     return str(exc) or type(exc).__name__
+
+
+def _named_cause(exc: BaseException) -> Optional[tuple[str, Optional[str]]]:
+    """The code for a known failure anywhere in the chain that led to `exc`:
+    a route reports a missing ffmpeg as a plain HTTP error, with the real
+    exception behind it."""
+    seen: Optional[BaseException] = exc
+    for _ in range(6):
+        if seen is None:
+            return None
+        named = _EXCEPTION_CODES.get(type(seen).__name__)
+        if named is not None:
+            return named
+        seen = seen.__cause__ or seen.__context__
+    return None
+
+
+def _error_detail(exc: BaseException) -> dict[str, Any]:
+    hint: Optional[str] = None
+    named_cause = _named_cause(exc)
+    if named_cause is not None:
+        code, hint = named_cause
+    elif isinstance(exc, ProcessRunError):
+        code, hint = exc.code, exc.hint
+    elif isinstance(exc, WorkspacePathError):
+        code = exc.code
+    elif isinstance(exc, HTTPException):
+        detail = exc.detail
+        named = detail.get("code") if isinstance(detail, dict) else None
+        code = named if isinstance(named, str) and named else _STATUS_CODES.get(exc.status_code, "failed")
+    else:
+        code = "failed"
+    return {"code": code, "message": _error_text(exc), "hint": hint}
 
 
 def _progress(run: ProcessRun):
@@ -175,26 +239,38 @@ def _megabytes(size: int) -> str:
     return f", about {max(1, round(size / 1_000_000))} MB" if size > 0 else ""
 
 
-def _install_image_requirements(run: ProcessRun, op_id: str, payload: dict[str, Any]) -> None:
-    """Install what an image op still needs, but only when the caller asked.
+_DOWNLOAD_HINT = "Ask the user first, then send the same request with install set to true."
+
+
+def _pending_image_requirements(op_id: str, payload: dict[str, Any]) -> list[Any]:
+    """What an image op still has to download. Refuses when there is something
+    and the caller did not allow it.
 
     A headless caller never triggers a download by accident: without
-    `input.install: true` the run stops with a message that says what would be
-    fetched and how to allow it.
+    `input.install: true` the request is refused with a message that says what
+    would be fetched and how to allow it.
     """
     from routers import image
     op = image._get_op(op_id)
     pending = [req for req in op.requirements if not req.is_ready()]
-    if not pending:
-        return
-    names = ", ".join(req.label for req in pending)
-    if payload.get("install") is not True:
+    if pending and payload.get("install") is not True:
+        names = ", ".join(req.label for req in pending)
         size = sum(req.download_bytes() or 0 for req in pending)
         raise ProcessRunError(
             409,
             f"image/{op_id} needs a one-time download first: {names}{_megabytes(size)}. "
             "Run it again with install set to true (inside `input` over HTTP) to download it and run.",
+            code="needs_download", hint=_DOWNLOAD_HINT,
         )
+    return pending
+
+
+def _install_image_requirements(run: ProcessRun, op_id: str, payload: dict[str, Any]) -> None:
+    """Install what an image op still needs (the caller allowed it, or nothing is missing)."""
+    from routers import image
+    pending = _pending_image_requirements(op_id, payload)
+    if not pending:
+        return
     report = _progress(run)
     for index, req in enumerate(pending):
         def step(msg: dict, _index: int = index, _label: str = req.label) -> None:
@@ -267,13 +343,14 @@ def _execute(run: ProcessRun, family: str, target: str, payload: dict[str, Any])
         _finish(run, "cancelled")
         return
     run.status = "running"
+    _persist(run)
     try:
         _WORKERS[family](run, target, payload)
     except Exception as exc:  # the run record is the only place a caller can see it
         if run.cancel_event.is_set():
             _finish(run, "cancelled")
         else:
-            _finish(run, "error", _error_text(exc))
+            _finish(run, "error", _error_text(exc), _error_detail(exc))
 
 
 # ------------------------------------------------------------------ #
@@ -291,8 +368,18 @@ def _start_model(run: ProcessRun, model_id: str, payload: dict[str, Any]) -> Non
     try:
         generator_registry.get_generator(model_id)
         manifest = generator_registry.get_manifest(model_id)
+        status = generator_registry.model_status(model_id)
     except (KeyError, ValueError) as exc:
         raise ProcessRunError(404, str(exc)) from exc
+    # The generation queue downloads a missing model by itself when it loads it.
+    # A headless caller has to allow that, as for an image op's requirements.
+    if not status.get("downloaded") and payload.get("install") is not True:
+        raise ProcessRunError(
+            409,
+            f"model/{model_id} is not downloaded yet ({status.get('name') or model_id}). Starting it would "
+            "download its weights. Run it again with install set to true (inside `input` over HTTP) to allow that.",
+            code="needs_download", hint=_DOWNLOAD_HINT,
+        )
 
     params = {key: value for key, value in _params(payload).items() if key not in RESERVED_ARTIFACT_PARAMS}
     text = payload.get("text")
@@ -341,6 +428,8 @@ def _start_model(run: ProcessRun, model_id: str, payload: dict[str, Any]) -> Non
     future.add_done_callback(lambda _done: generation._record_job_end(job_id))
     run.generation_job_id = job_id
     run.details = {"generation_job_id": job_id, "output_type": manifest.get("output", "mesh")}
+    # Write the end state down even when nobody polls the run before a restart.
+    future.add_done_callback(lambda _done: _sync_model(run))
 
 
 def _sync_model(run: ProcessRun) -> None:
@@ -350,12 +439,15 @@ def _sync_model(run: ProcessRun) -> None:
     from routers import generation
     job = generation._jobs.get(run.generation_job_id)
     if job is None:
-        _finish(run, "error", "The generation job is no longer known to the server")
+        message = "The generation job is no longer known to the server"
+        _finish(run, "error", message, {"code": "generation_lost", "message": message, "hint": None})
         return
     run.progress = job.progress
     run.step = job.step
     if job.status in ("pending", "running"):
-        run.status = job.status
+        if run.status != job.status:
+            run.status = job.status
+            _persist(run)
         return
     if job.status == "done" and job.output_url:
         relative = job.output_url.removeprefix("/workspace/")
@@ -363,7 +455,8 @@ def _sync_model(run: ProcessRun) -> None:
             **describe_file(registry.WORKSPACE_DIR / relative),
             "type": run.details.get("output_type"),
         }
-    _finish(run, job.status, job.error)
+    detail = {"code": "generation_failed", "message": job.error, "hint": None} if job.error else None
+    _finish(run, job.status, job.error, detail)
 
 
 # ------------------------------------------------------------------ #
@@ -382,14 +475,25 @@ def start(process: str, payload: dict[str, Any], request_key: Optional[str] = No
                 existing = _runs.get(_request_keys.get(key, ""))
             if existing is not None:
                 if existing.process != process:
-                    raise ProcessRunError(
-                        409, f"request_key {key!r} already belongs to a {existing.process} run "
-                             f"({existing.run_id}). Use a new key for a different request.",
-                    )
+                    raise _key_conflict(key, existing.process, existing.run_id)
                 _sync_model(existing)
                 return {**existing.public(), "reused": True}
+            # Not live any more (finished long ago, or from before a restart).
+            stored = process_run_store.find_by_request_key(key)
+            if stored is not None:
+                if stored.get("process") != process:
+                    raise _key_conflict(key, str(stored.get("process")), str(stored.get("run_id")))
+                return {**stored, "reused": True}
         started = _start(process, payload, key)
     return {**started, "reused": False}
+
+
+def _key_conflict(key: str, process: str, run_id: str) -> ProcessRunError:
+    return ProcessRunError(
+        409, f"request_key {key!r} already belongs to a {process} run ({run_id}). "
+             "Use a new key for a different request.",
+        code="request_key_conflict", hint="Use a new key for a different request.",
+    )
 
 
 def _start(process: str, payload: dict[str, Any], request_key: Optional[str]) -> dict[str, Any]:
@@ -417,17 +521,19 @@ def _start(process: str, payload: dict[str, Any], request_key: Optional[str]) ->
             elif family == "image":
                 from routers.image import _resolve_image_path
                 _resolve_image_path(_path(payload))
+                _pending_image_requirements(target, payload)
             elif family == "mesh":
                 from routers.optimize import _resolve_input_path
                 _resolve_input_path(_path(payload))
     except WorkspacePathError as exc:
-        raise ProcessRunError(exc.status, exc.message) from exc
+        raise ProcessRunError(exc.status, exc.message, code=exc.code) from exc
     except HTTPException as exc:
-        raise ProcessRunError(exc.status_code, _error_text(exc)) from exc
+        raise ProcessRunError(exc.status_code, _error_text(exc), code=_error_detail(exc)["code"]) from exc
     with _lock:
         _runs[run.run_id] = run
         if request_key is not None:
             _request_keys[request_key] = run.run_id
+    _persist(run)
     if family != "model":
         _executor.submit(_execute, run, family, target, payload)
     return run.public()
@@ -437,7 +543,7 @@ def get(run_id: str) -> Optional[dict[str, Any]]:
     with _lock:
         run = _runs.get(run_id)
     if run is None:
-        return None
+        return process_run_store.get(run_id)
     _sync_model(run)
     return run.public()
 
@@ -446,7 +552,9 @@ def cancel(run_id: str) -> Optional[dict[str, Any]]:
     with _lock:
         run = _runs.get(run_id)
     if run is None:
-        return None
+        stored = process_run_store.get(run_id)
+        # A run only the store knows has ended: there is nothing left to stop.
+        return None if stored is None else {"cancelled": False, "status": stored.get("status")}
     _sync_model(run)
     if run.status in TERMINAL:
         return {"cancelled": False, "status": run.status}
@@ -460,9 +568,15 @@ def cancel(run_id: str) -> Optional[dict[str, Any]]:
     return {"cancelled": True, "status": run.status}
 
 
-def list_recent(limit: int = 50) -> list[dict[str, Any]]:
+def list_recent(limit: int = 50, status: Optional[str] = None) -> list[dict[str, Any]]:
+    """Newest first: the live runs, then the ones only the store still has."""
     with _lock:
-        runs = sorted(_runs.values(), key=lambda run: run.created_at, reverse=True)[:limit]
-    for run in runs:
+        live = list(_runs.values())
+    for run in live:
         _sync_model(run)
-    return [run.public() for run in runs]
+    records = {run.run_id: run.public() for run in live}
+    for stored in process_run_store.list():
+        records.setdefault(str(stored.get("run_id")), stored)
+    listed = [record for record in records.values() if status is None or record.get("status") == status]
+    listed.sort(key=lambda record: record.get("created_at") or 0, reverse=True)
+    return listed[:limit]

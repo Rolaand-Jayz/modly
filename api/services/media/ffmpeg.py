@@ -20,6 +20,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from services.child_processes import tied_to_parent
+
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm", ".mkv", ".m4v"})
 AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"})
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -182,7 +184,7 @@ def run_ffmpeg(
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=errors, text=True,
-            encoding="utf-8", errors="replace", **_no_window(),
+            encoding="utf-8", errors="replace", **_no_window(), **tied_to_parent(),
         )
         started = time.monotonic()
         stop_watch = threading.Event()

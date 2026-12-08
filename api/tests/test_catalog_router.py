@@ -31,7 +31,8 @@ FAKE_MODEL_STATUS = {
 FAKE_MODEL_MANIFEST = {"input": "video", "output": "video", "params_schema": [{"id": "strength", "type": "float"}]}
 VIDEO_OP_IDS = {"probe", "thumbnail", "extract_frames", "frames_to_video", "trim", "resize", "fps_convert",
                "concat", "add_audio", "extract_audio", "to_gif", "to_webm"}
-HOW_TO_KEYS = {"run_now", "run_in_background", "find_files", "read_a_file", "bring_a_file_in", "paths"}
+HOW_TO_KEYS = {"run_now", "run_in_background", "check_the_machine", "find_files", "read_a_file",
+               "bring_a_file_in", "paths"}
 CATALOG_KEYS = {"data_types", "extensions", "ops", "ffmpeg", "how_to", "input_conventions"}
 
 
@@ -48,6 +49,15 @@ def build_extensions(root: Path) -> Path:
     (python / "processor.py").write_text(
         "import json, sys\nm = json.loads(sys.stdin.readline())\n"
         "print(json.dumps({'type': 'done', 'result': {'text': 'ok'}}), flush=True)\n", encoding="utf-8")
+    sleeper = ext / "sleeper"
+    sleeper.mkdir()
+    (sleeper / "manifest.json").write_text(json.dumps({
+        "id": "sleeper", "name": "Sleeper", "type": "process", "entry": "processor.py",
+    }), encoding="utf-8")
+    (sleeper / "processor.py").write_text(
+        "import json, sys, time\nsys.stdin.readline()\n"
+        "print(json.dumps({'type': 'progress', 'percent': 5, 'label': 'Sleeping'}), flush=True)\n"
+        "time.sleep(30)\n", encoding="utf-8")
     javascript = ext / "js-fake"
     javascript.mkdir()
     (javascript / "manifest.json").write_text(json.dumps({
@@ -324,8 +334,11 @@ class CatalogRouterTests(unittest.TestCase):
     def test_the_catalog_says_how_run_inputs_are_read(self):
         conventions = self.get_json("/catalog")["input_conventions"]
         self.assertEqual(conventions, self.get_json("/automation/capabilities")["input_conventions"])
-        for key in ("path", "params", "by_process", "request_key", "statuses", "waiting"):
+        for key in ("path", "params", "by_process", "request_key", "statuses", "errors", "kept", "waiting"):
             self.assertIsInstance(conventions[key], (str, dict))
+        self.assertIn("interrupted", conventions["statuses"])
+        for code in ("needs_download", "request_key_conflict", "ffmpeg_missing", "not_found"):
+            self.assertIn(code, conventions["errors"])
         self.assertEqual(set(conventions["by_process"]),
                          {"video/<op>", "image/<op>", "mesh/<op>", "extension/<id>[/<node>]", "model/<model id>"})
         # The names a caller must not guess are spelled out.
@@ -339,9 +352,21 @@ class CatalogRouterTests(unittest.TestCase):
                 response = self.client.post("/process-runs", json={"process": process, "input": {"path": self.relative}})
                 self.assertEqual(response.status_code, status, response.text)
                 self.assertIsInstance(response.json()["detail"], str)
+                # The same refusal for a program: a code to branch on beside the message.
+                error = response.json()["error"]
+                self.assertEqual(set(error), {"code", "message", "hint"})
+                self.assertEqual(error["message"], response.json()["detail"])
+                self.assertEqual(error["code"], "not_found" if status == 404 else "invalid_input")
         missing_path = self.client.post("/process-runs", json={"process": "video/probe"})
         self.assertEqual(missing_path.status_code, 400)
         self.assertIn("input.path is required", missing_path.json()["detail"])
+        missing_file = self.client.post("/process-runs", json={"process": "video/probe", "input": {"path": "Videos/no.mp4"}})
+        self.assertEqual((missing_file.status_code, missing_file.json()["error"]["code"]), (404, "not_found"))
+        self.client.post("/process-runs", json={"process": "video/probe", "input": {"path": self.relative}, "request_key": "k"})
+        clash = self.client.post("/process-runs", json={"process": "video/trim", "input": {"path": self.relative}, "request_key": "k"})
+        self.assertEqual((clash.status_code, clash.json()["error"]["code"]), (409, "request_key_conflict"))
+        self.assertTrue(clash.json()["error"]["hint"])
+        self.drain_runs()
         self.assertEqual(self.client.post("/process-runs", json={"input": {}}).status_code, 422)
         self.assertEqual(self.client.post("/process-runs", json={"process": "video/probe", "input": []}).status_code, 422)
         self.assertEqual(self.get_json("/process-runs/unknown", 404)["detail"], "Process run unknown not found")
@@ -357,6 +382,37 @@ class CatalogRouterTests(unittest.TestCase):
         self.assertIn("Modly app only", failed["error"])
         cancelled = self.client.post(f"/process-runs/{run_id}/cancel").json()
         self.assertEqual(cancelled, {"cancelled": False, "status": "error"})
+
+    def test_runs_can_be_listed_by_status(self):
+        started = self.client.post("/process-runs", json={"process": "video/probe", "input": {"path": self.relative}}).json()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and self.get_json(f"/process-runs/{started['run_id']}")["status"] != "done":
+            time.sleep(0.02)
+        self.assertEqual([run["run_id"] for run in self.get_json("/process-runs?status=done")["runs"]], [started["run_id"]])
+        self.assertEqual(self.get_json("/process-runs?status=error")["runs"], [])
+        self.assertIn("Unknown status", self.get_json("/process-runs?status=failed", 400)["detail"])
+
+    def test_system_status_reports_gpu_memory_runs_and_loaded_models(self):
+        gpu = {"gpus": [{"index": 1, "vendor": "amd", "name": "AMD Radeon (744c)", "total_bytes": 16, "used_bytes": 6,
+                         "available_bytes": 10, "total_gb": 16.0, "available_gb": 10.0}]}
+        gpu["primary"] = gpu["gpus"][0]
+        loaded = [dict(FAKE_MODEL_STATUS, loaded=True), dict(FAKE_MODEL_STATUS, id="other/model", loaded=False)]
+        with patch.object(catalog.gpu_memory, "sample", return_value=gpu), \
+                patch.object(generator_registry, "all_status", return_value=loaded):
+            body = self.get_json("/system/status")
+        self.assertEqual(set(body), {"gpu", "runs", "loaded_models", "ffmpeg"})
+        self.assertEqual(body["gpu"], gpu)
+        self.assertEqual(body["runs"], {"pending": 0, "running": []})
+        self.assertEqual(body["loaded_models"], [FAKE_MODEL_STATUS["id"]])
+        self.assertEqual(body["ffmpeg"]["encoder"]["name"], "libx264")
+
+    def test_system_status_lists_a_run_in_progress(self):
+        started = self.client.post("/process-runs", json={"process": "extension/sleeper", "input": {}}).json()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and self.get_json(f"/process-runs/{started['run_id']}")["status"] != "running":
+            time.sleep(0.02)
+        running = self.get_json("/system/status")["runs"]["running"]
+        self.assertEqual([(run["run_id"], run["process"]) for run in running], [(started["run_id"], "extension/sleeper")])
 
     def test_catalog_helpers_without_http(self):
         self.assertEqual(catalog.extensions_catalog()[0]["id"], "fake/video")

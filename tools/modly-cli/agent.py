@@ -72,11 +72,14 @@ WORKFLOW_ASSET_SUFFIXES = {".glb", ".gltf", ".obj", ".stl", ".ply"}
 class ModlyCliError(RuntimeError):
     """Expected user/API failure that should be reported as JSON."""
 
-    def __init__(self, message: str, *, code: str = "MODLY_CLI_ERROR", http_status: int | None = None) -> None:
+    def __init__(self, message: str, *, code: str = "MODLY_CLI_ERROR", http_status: int | None = None,
+                 detail: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.http_status = http_status
+        # Modly's own {code, message, hint} for the failure, when it sent one.
+        self.detail = detail
 
 
 def _json_print(data: dict[str, Any], *, compact: bool = False) -> None:
@@ -84,6 +87,16 @@ def _json_print(data: dict[str, Any], *, compact: bool = False) -> None:
         print(json.dumps(data, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(data, indent=2, sort_keys=True))
+
+
+def _error_object(body: str) -> dict[str, Any] | None:
+    """The {code, message, hint} object Modly puts in a refusal, when there is one."""
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    return error if isinstance(error, dict) and error.get("code") else None
 
 
 def _request_json(
@@ -100,7 +113,10 @@ def _request_json(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise ModlyCliError(f"HTTP {exc.code} from {url}: {detail}", code=f"HTTP_{exc.code}", http_status=exc.code) from exc
+        raise ModlyCliError(
+            f"HTTP {exc.code} from {url}: {detail}", code=f"HTTP_{exc.code}", http_status=exc.code,
+            detail=_error_object(detail),
+        ) from exc
     except urllib.error.URLError as exc:
         raise ModlyCliError(f"Cannot reach Modly API at {url}: {exc.reason}", code="API_UNAVAILABLE") from exc
     try:
@@ -1175,7 +1191,8 @@ def cmd_process_run_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
-PROCESS_RUN_TERMINAL = ("done", "error", "cancelled")
+PROCESS_RUN_TERMINAL = ("done", "error", "cancelled", "interrupted")
+PROCESS_RUN_STATUSES = ("pending", "running", *PROCESS_RUN_TERMINAL)
 ASSET_TYPES = ("image", "video", "audio", "mesh", "text", "scene", "frames")
 
 
@@ -1221,8 +1238,14 @@ def _process_run_result(base_url: str, status: dict[str, Any]) -> dict[str, Any]
     """The final JSON for a finished run; raises when it did not end well."""
     run_id = str(status.get("run_id") or "")
     state = status.get("status")
+    detail = status.get("error_detail") if isinstance(status.get("error_detail"), dict) else None
     if state == "error":
-        raise ModlyCliError(str(status.get("error") or f"Process run {run_id} failed"), code="PROCESS_RUN_FAILED")
+        raise ModlyCliError(str(status.get("error") or f"Process run {run_id} failed"), code="PROCESS_RUN_FAILED", detail=detail)
+    if state == "interrupted":
+        raise ModlyCliError(
+            str(status.get("error") or f"Process run {run_id} was interrupted") + ". Start it again with a new --request-key.",
+            code="PROCESS_RUN_INTERRUPTED", detail=detail,
+        )
     if state == "cancelled":
         raise ModlyCliError(f"Process run {run_id} was cancelled", code="PROCESS_RUN_CANCELLED")
     output = status.get("output") if isinstance(status.get("output"), dict) else {}
@@ -1288,6 +1311,25 @@ def _cmd_op(family: str):
             raise ModlyCliError(f"{family} {args.op} needs a workspace-relative path", code="INVALID_ARGUMENTS")
         return _run_process(args, f"{family}/{operation}", _run_payload(args))
     return command
+
+
+def cmd_process_run_list(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    query = {"limit": str(args.limit)}
+    if args.status:
+        query["status"] = args.status
+    data = _request_supported_contract("GET", f"{base_url}/process-runs?{urllib.parse.urlencode(query)}", timeout=args.request_timeout)
+    _json_print({"ok": True, "base_url": base_url, "runs": data.get("runs", []) if isinstance(data, dict) else data}, compact=args.compact)
+    return 0
+
+
+def cmd_system_status(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    data = _request_supported_contract("GET", f"{base_url}/system/status", timeout=args.request_timeout)
+    _json_print({"ok": True, "base_url": base_url, "system": data}, compact=args.compact)
+    return 0
 
 
 def cmd_process_run_wait(args: argparse.Namespace) -> int:
@@ -1466,6 +1508,15 @@ def build_parser() -> argparse.ArgumentParser:
     process_wait.add_argument("--poll", type=float, default=DEFAULT_POLL_SECONDS)
     process_wait.add_argument("--progress", action="store_true")
     process_wait.set_defaults(func=cmd_process_run_wait)
+    process_list = process_sub.add_parser("list", help="List recent process runs, newest first (also from before a restart)")
+    process_list.add_argument("--status", choices=PROCESS_RUN_STATUSES, help="Only runs in this status")
+    process_list.add_argument("--limit", type=int, default=20)
+    process_list.set_defaults(func=cmd_process_run_list)
+
+    system = sub.add_parser("system", help="The machine right now: GPU memory, runs in progress, loaded models")
+    system_sub = system.add_subparsers(dest="system_command", required=True)
+    system_status = system_sub.add_parser("status", help="Show GPU memory, running process runs and loaded models")
+    system_status.set_defaults(func=cmd_system_status)
 
     assets = sub.add_parser("assets", help="Find files in the workspace, or bring one in")
     assets_sub = assets.add_subparsers(dest="assets_command", required=True)
@@ -1590,7 +1641,10 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(argv)
         return int(args.func(args))
     except ModlyCliError as exc:
-        _json_print({"ok": False, "code": exc.code, "message": exc.message, "error": exc.message}, compact=getattr(args, "compact", False) if args else False)
+        failure: dict[str, Any] = {"ok": False, "code": exc.code, "message": exc.message, "error": exc.message}
+        if exc.detail:
+            failure["detail"] = exc.detail
+        _json_print(failure, compact=getattr(args, "compact", False) if args else False)
         return 1
     except SystemExit as exc:
         code = exc.code

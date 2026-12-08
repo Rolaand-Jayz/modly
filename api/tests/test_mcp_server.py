@@ -60,6 +60,13 @@ class _Api:
             return httpx.Response(200, json={"run_id": "run-1", "status": "pending"})
         if path.endswith("/cancel"):
             return httpx.Response(200, json={"cancelled": True})
+        if request.method == "GET" and path == "/process-runs":
+            return httpx.Response(200, json={"runs": [{"run_id": "run-1", "status": "interrupted"}]})
+        if path == "/system/status":
+            return httpx.Response(200, json={"gpu": {"primary": {"available_gb": 10.0}}})
+        if path == "/process-runs/refused":
+            return httpx.Response(409, json={"detail": "needs a download", "error": {
+                "code": "needs_download", "message": "needs a download", "hint": "Ask the user first."}})
         if path == "/process-runs/missing":
             return httpx.Response(404, json={"detail": "Process run missing not found"})
         if path.startswith("/process-runs/"):
@@ -122,6 +129,32 @@ class CatalogToolTests(unittest.TestCase):
             "modly_video_trim", "modly_video_frames_to_video", "modly_image_remove_background",
             "modly_image_auto_frame", "modly_mesh_prepare_for_web",
         ])
+
+    def test_per_operation_tools_can_be_switched_off_or_narrowed(self) -> None:
+        cases = {
+            None: mcp_server.OP_FAMILIES, "": mcp_server.OP_FAMILIES, "all": mcp_server.OP_FAMILIES,
+            "ON": mcp_server.OP_FAMILIES, "off": (), "none": (), "0": (),
+            "video": ("video",), " mesh , video ": ("video", "mesh"), "audio": (),
+        }
+        for raw, families in cases.items():
+            with self.subTest(raw=raw):
+                environment = {} if raw is None else {mcp_server.OP_TOOLS_ENV: raw}
+                with mock.patch.dict(mcp_server.os.environ, environment, clear=False):
+                    if raw is None:
+                        mcp_server.os.environ.pop(mcp_server.OP_TOOLS_ENV, None)
+                    self.assertEqual(mcp_server.op_tool_families(), families)
+        self.assertEqual(mcp_server.catalog_tools(CATALOG, ()), [])
+        self.assertEqual([tool.name for tool in mcp_server.catalog_tools(CATALOG, ("image",))],
+                         ["modly_image_remove_background", "modly_image_auto_frame"])
+
+        async def catalog():
+            return CATALOG
+        with mock.patch.object(mcp_server, "_fetch_catalog", catalog), \
+                mock.patch.dict(mcp_server.os.environ, {mcp_server.OP_TOOLS_ENV: "off"}):
+            names = [tool.name for tool in asyncio.run(mcp_server.list_tools())]
+        self.assertFalse([name for name in names if mcp_server._OP_TOOL.match(name)])
+        for kept in ("modly_catalog", "modly_run", "modly_list_runs", "modly_system_status", "modly_decimate_mesh"):
+            self.assertIn(kept, names)
 
     def test_list_tools_adds_catalog_tools_when_the_app_answers(self) -> None:
         async def catalog():
@@ -194,6 +227,27 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(json.loads(api.call("modly_run_status", {"run_id": "run-1"}))["status"], "done")
         self.assertEqual(json.loads(api.call("modly_cancel_run", {"run_id": "run-1"})), {"cancelled": True})
         self.assertIn("Modly API error 404", api.call("modly_run_status", {"run_id": "missing"}))
+
+    def test_list_runs_and_system_status(self) -> None:
+        api = _Api()
+        self.assertEqual(json.loads(api.call("modly_list_runs", {"status": "interrupted", "limit": 999}))["runs"][0]["status"],
+                         "interrupted")
+        self.assertEqual(api.requests[-1], ("GET", "/process-runs", {"limit": "200", "status": "interrupted"}))
+        api.call("modly_list_runs", {})
+        self.assertEqual(api.requests[-1], ("GET", "/process-runs", {"limit": "20"}))
+        self.assertEqual(json.loads(api.call("modly_system_status", {}))["gpu"]["primary"]["available_gb"], 10.0)
+
+    def test_an_interrupted_run_ends_the_wait(self) -> None:
+        api = _Api([{"status": "running"}, {"status": "interrupted", "error_detail": {"code": "interrupted"}}])
+        answer = json.loads(api.call("modly_run_status", {"run_id": "run-1", "wait_seconds": 30}))
+        self.assertEqual(answer["status"], "interrupted")
+        self.assertNotIn("hint", answer)
+
+    def test_a_refusal_with_a_code_is_passed_on_whole(self) -> None:
+        api = _Api()
+        answer = json.loads(api.call("modly_run_status", {"run_id": "refused"}))
+        self.assertEqual(answer, {"status": "refused", "http_status": 409, "error": {
+            "code": "needs_download", "message": "needs a download", "hint": "Ask the user first."}})
 
     def test_catalog_sections(self) -> None:
         api = _Api()

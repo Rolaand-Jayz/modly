@@ -27,9 +27,14 @@ async def lifespan(app: FastAPI):
     import services.generator_registry as registry
     from services.run_history import RUN_HISTORY_FILENAME, run_history
     run_history.start(lambda: registry.WORKSPACE_DIR / RUN_HISTORY_FILENAME)
+    # Headless process runs are kept the same way, so an agent can still read a
+    # run (and have its request_key recognised) after a restart.
+    from services.process_run_store import PROCESS_RUNS_FILENAME, process_run_store
+    process_run_store.start(lambda: registry.WORKSPACE_DIR / PROCESS_RUNS_FILENAME)
     yield
     # Shutdown: runs still in flight will never finish
     run_history.stop()
+    process_run_store.stop()
     # Unload all models and stop the local LLM server
     generator_registry.unload_all()
     from services.llm_server import llama_pool

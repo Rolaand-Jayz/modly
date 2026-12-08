@@ -11,16 +11,19 @@ files, and one way to run any of it in the background.
   POST /catalog/import             copy a file from this machine into the workspace
   GET  /automation/capabilities    same as /catalog (the CLI's `capability list`)
   POST /process-runs               start {process, input}
+  GET  /process-runs               recent runs, newest first (?status=&limit=)
   GET  /process-runs/{id}          poll
   POST /process-runs/{id}/cancel
+  GET  /system/status              GPU memory, what is running, what is loaded
 """
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from services import process_runs
+from services import gpu_memory, process_runs
 from services.media import ffmpeg
 from services.workspace_files import DATA_TYPES, WorkspacePathError, import_file, list_assets
 
@@ -150,7 +153,8 @@ INPUT_CONVENTIONS: dict[str, Any] = {
         "video/<op>": "path (required; a frames folder for frames_to_video) and params. "
                       "Other files an op needs (clips, audio) go in params as workspace-relative paths.",
         "image/<op>": "path (required) and params. install: true allows the one-time download an op lists "
-                      "under requirements; without it the run is refused with what it would download.",
+                      "under requirements; without it the request is refused (needs_download) with what it "
+                      "would download.",
         "mesh/<op>": "path (required) and params.",
         "extension/<id>[/<node>]": "path for a node whose input is a file, text for a text input, texts for "
                                    "several text inputs, and params. A node that takes several images reads "
@@ -161,13 +165,25 @@ INPUT_CONVENTIONS: dict[str, Any] = {
                             "A text model takes text, which is passed to the model as params.prompt. "
                             "A scene or video model takes path; the host hands it to the model itself as "
                             "scene_manifest_path or video_path, so those two names cannot be set through params. "
-                            "collection names the workspace folder the result is filed under (default Workflows).",
+                            "collection names the workspace folder the result is filed under (default Workflows). "
+                            "A model whose `downloaded` is false is refused (needs_download) unless install is true: "
+                            "starting it downloads its weights.",
     },
     "request_key": "Optional, beside process and input. Any string you choose per request. Sending the same "
                    "process with the same key again returns the run already started (reused: true) instead of "
-                   "starting another, so a call can be retried safely after a timeout.",
-    "statuses": "pending, running, then one of done, error, cancelled. output is set when the run wrote a file; "
-                "details holds what the run measured or reported.",
+                   "starting another, so a call can be retried safely after a timeout. A key is remembered "
+                   "for as long as its run is kept, also across a restart of Modly.",
+    "statuses": "pending, running, then one of done, error, cancelled, interrupted. interrupted means Modly "
+                "stopped before the run finished: nothing will finish it, so start it again with a new "
+                "request_key. output is set when the run wrote a file (outputs lists every file, output "
+                "first); details holds what the run measured or reported.",
+    "errors": "A run that ended in error or interrupted has error (the message) and error_detail "
+              "{code, message, hint}. A request refused at the start answers 4xx with detail (the message) "
+              "and error {code, message, hint}. Codes: invalid_input, missing_path, wrong_type, too_large, "
+              "forbidden, not_found, needs_download, request_key_conflict, conflict, ffmpeg_missing, "
+              "ffmpeg_failed, generation_failed, generation_lost, interrupted, failed.",
+    "kept": "The last 500 runs are kept in the workspace and survive a restart. "
+            "GET /process-runs lists them, newest first.",
     "waiting": "Start a run, then poll GET /process-runs/{run_id}. Keep any single wait under 45 seconds: "
                "several agent hosts end a tool call at 60. The run keeps going in the backend either way.",
 }
@@ -186,7 +202,9 @@ def full_catalog() -> dict[str, Any]:
             "run_now": "POST /video/op/{id}, /image/op/{id} or /optimize/op/{id} with {path, params}: answers when done.",
             "run_in_background": 'POST /process-runs {"process": <process id>, "input": {"path": ..., "params": {...}}, '
                                  '"request_key": <your own id>}, then GET /process-runs/{run_id} until status is '
-                                 "done, error or cancelled. See input_conventions.",
+                                 "done, error, cancelled or interrupted. See input_conventions.",
+            "check_the_machine": "GET /system/status: GPU memory in use and free, runs in progress, loaded models. "
+                                 "Compare a model's vram_gb with the free GPU memory before starting it.",
             "find_files": "GET /catalog/assets?type=video (also image, audio, mesh, text, scene, frames).",
             "read_a_file": "GET /workspace/{relative_path} (supports byte ranges).",
             "bring_a_file_in": 'POST /catalog/import {"path": <absolute path on this machine>} copies it into the workspace.',
@@ -257,6 +275,31 @@ async def import_into_workspace(body: ImportRequest):
         raise HTTPException(exc.status, {"code": exc.code, "message": exc.message}) from exc
 
 
+RUN_STATUSES = ("pending", "running", "done", "error", "cancelled", "interrupted")
+
+
+def system_status() -> dict[str, Any]:
+    from services.generator_registry import generator_registry
+    runs = process_runs.list_recent(200)
+    return {
+        "gpu": gpu_memory.sample(),
+        "runs": {
+            "pending": sum(1 for run in runs if run.get("status") == "pending"),
+            "running": [
+                {"run_id": run["run_id"], "process": run["process"], "progress": run.get("progress"), "step": run.get("step")}
+                for run in runs if run.get("status") == "running"
+            ],
+        },
+        "loaded_models": [status["id"] for status in generator_registry.all_status() if status.get("loaded")],
+        "ffmpeg": ffmpeg.summary(),
+    }
+
+
+@router.get("/system/status")
+async def get_system_status():
+    return await run_in_threadpool(system_status)
+
+
 class ProcessRunRequest(BaseModel):
     process: str
     input: dict[str, Any] = Field(default_factory=dict)
@@ -269,12 +312,18 @@ async def start_process_run(body: ProcessRunRequest):
     try:
         return await run_in_threadpool(process_runs.start, body.process, body.input, body.request_key)
     except process_runs.ProcessRunError as exc:
-        raise HTTPException(exc.status, exc.message) from exc
+        # `detail` stays the plain message; `error` is the same refusal to branch on.
+        return JSONResponse({"detail": exc.message, "error": exc.detail()}, status_code=exc.status)
 
 
 @router.get("/process-runs")
-async def list_process_runs(limit: int = Query(50, ge=1, le=200)):
-    return {"runs": await run_in_threadpool(process_runs.list_recent, limit)}
+async def list_process_runs(
+    limit: int = Query(50, ge=1, le=200),
+    status: Optional[str] = Query(None, description="Only runs in this status"),
+):
+    if status is not None and status not in RUN_STATUSES:
+        raise HTTPException(400, f"Unknown status {status!r}: use one of {', '.join(RUN_STATUSES)}")
+    return {"runs": await run_in_threadpool(process_runs.list_recent, limit, status)}
 
 
 @router.get("/process-runs/{run_id}")

@@ -25,6 +25,9 @@ change to this file. modly_catalog lists everything, modly_list_assets finds
 files, and modly_run starts any operation, process extension or model by its
 process id. Results are JSON with the output's workspace-relative and absolute
 paths, ready to pass to the next tool.
+
+MODLY_MCP_OP_TOOLS shortens the tool list for hosts that load every tool up
+front: "off" drops the per-operation tools, "video,image" keeps those families.
 """
 
 import asyncio
@@ -73,7 +76,12 @@ HAND_WRITTEN_MESH_OPS = frozenset({
     "recenter", "drop_to_ground", "auto_orient", "normalize_scale",
 })
 _OP_TOOL = re.compile(rf"^modly_({'|'.join(OP_FAMILIES)})_([a-z0-9_]+)$")
-_RUN_DONE = ("done", "error", "cancelled")
+_RUN_DONE = ("done", "error", "cancelled", "interrupted")
+_RUN_STATUSES = ("pending", "running", *_RUN_DONE)
+# Which families get one tool per operation. Every operation stays reachable
+# through modly_catalog + modly_run either way; hosts that load every tool up
+# front can switch the per-operation tools off to keep the list short.
+OP_TOOLS_ENV = "MODLY_MCP_OP_TOOLS"
 # One call never holds longer than this: several agent hosts end a tool call
 # at 60 s, and a call cut off there loses its answer. The run itself keeps
 # going in Modly; modly_run_status picks it up.
@@ -154,11 +162,25 @@ def op_tool(op: dict) -> Tool:
     )
 
 
-def catalog_tools(catalog: dict) -> list[Tool]:
+def op_tool_families(raw: Optional[str] = None) -> tuple[str, ...]:
+    """Families to list per-operation tools for, from MODLY_MCP_OP_TOOLS:
+    unset, "all" or "on" is every family; "none" or "off" is none; otherwise a
+    comma-separated list such as "video,image"."""
+    value = (os.environ.get(OP_TOOLS_ENV, "") if raw is None else raw).strip().lower()
+    if value in ("", "all", "on", "1", "true", "yes"):
+        return OP_FAMILIES
+    if value in ("none", "off", "0", "false", "no"):
+        return ()
+    wanted = {part.strip() for part in value.split(",")}
+    return tuple(family for family in OP_FAMILIES if family in wanted)
+
+
+def catalog_tools(catalog: dict, families: Optional[tuple[str, ...]] = None) -> list[Tool]:
     """One tool per catalog operation that no hand-written tool already covers."""
+    listed = op_tool_families() if families is None else families
     tools = []
     for op in catalog.get("ops") or []:
-        if op.get("family") not in OP_FAMILIES or not op.get("id") or not op.get("process"):
+        if op.get("family") not in listed or not op.get("id") or not op.get("process"):
             continue
         if op["family"] == "mesh" and op["id"] in HAND_WRITTEN_MESH_OPS:
             continue
@@ -277,6 +299,28 @@ GENERAL_TOOLS = [
             "properties": {"run_id": {"type": "string", "description": "The run_id to stop."}},
             "required": ["run_id"],
         },
+    ),
+    Tool(
+        name="modly_list_runs",
+        description=(
+            "Recent runs, newest first, as JSON, including runs from before Modly was last restarted. "
+            "Use it to find a run whose run_id you lost, or to see what is still going."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": list(_RUN_STATUSES), "description": "Only runs in this status."},
+                "limit": {"type": "integer", "description": "How many to return (default 20, at most 200)."},
+            },
+        },
+    ),
+    Tool(
+        name="modly_system_status",
+        description=(
+            "The machine right now, as JSON: GPU memory total, used and free, runs in progress, loaded models "
+            "and the video encoder. Check free GPU memory against a model's vram_gb before starting it."
+        ),
+        inputSchema={"type": "object", "properties": {}},
     ),
 ]
 
@@ -497,7 +541,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 "Make sure Modly is running."
             )
         except httpx.HTTPStatusError as e:
-            result = f"Modly API error {e.response.status_code}: {e.response.text[:300]}"
+            result = _refusal(e.response)
         except Exception as e:
             result = f"Error: {e}"
 
@@ -506,6 +550,19 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
 def _json(data: Any) -> str:
     return json.dumps(data, indent=2)
+
+
+def _refusal(response: httpx.Response) -> str:
+    """A 4xx/5xx answer as text. When Modly sent {code, message, hint}, pass it
+    on whole so the caller can act on the code and the hint."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("code"):
+        return _json({"status": "refused", "http_status": response.status_code, "error": error})
+    return f"Modly API error {response.status_code}: {response.text[:300]}"
 
 
 def _wait_seconds(args: dict, default: float) -> float:
@@ -583,6 +640,19 @@ async def _dispatch_general(client: httpx.AsyncClient, name: str, args: dict) ->
 
     if name == "modly_cancel_run":
         r = await client.post(f"/process-runs/{args['run_id']}/cancel")
+        r.raise_for_status()
+        return _json(r.json())
+
+    if name == "modly_list_runs":
+        query: dict[str, Any] = {"limit": max(1, min(200, int(args.get("limit") or 20)))}
+        if args.get("status"):
+            query["status"] = args["status"]
+        r = await client.get("/process-runs", params=query)
+        r.raise_for_status()
+        return _json(r.json())
+
+    if name == "modly_system_status":
+        r = await client.get("/system/status")
         r.raise_for_status()
         return _json(r.json())
 

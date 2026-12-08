@@ -64,8 +64,18 @@ def save_config(cfg: dict) -> None:
 _vram_gb_cache: Optional[float] = None
 
 
+def _amd_vram_gb() -> float:
+    """Total VRAM of the largest AMD GPU in GiB, read from amdgpu sysfs (Linux)."""
+    if not sys.platform.startswith("linux"):
+        return 0.0
+    from services.gpu_memory import read_amd_sysfs
+    totals = [gpu["total_bytes"] for gpu in read_amd_sysfs()]
+    return round(max(totals) / 1024 ** 3, 1) if totals else 0.0
+
+
 def detect_vram_gb() -> float:
-    """Total VRAM of the first NVIDIA GPU in GiB (0.0 if none/unknown)."""
+    """Total VRAM in GiB: the first NVIDIA GPU, else the largest AMD GPU on
+    Linux (0.0 if none/unknown)."""
     global _vram_gb_cache
     if _vram_gb_cache is not None:
         return _vram_gb_cache
@@ -74,9 +84,15 @@ def detect_vram_gb() -> float:
             ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10,
         ).stdout.strip().splitlines()
-        _vram_gb_cache = round(float(out[0]) / 1024.0, 1) if out else 0.0
+        detected = round(float(out[0]) / 1024.0, 1) if out else 0.0
     except Exception:
-        _vram_gb_cache = 0.0
+        detected = 0.0
+    if detected <= 0:
+        try:
+            detected = _amd_vram_gb()
+        except Exception:
+            detected = 0.0
+    _vram_gb_cache = detected
     return _vram_gb_cache
 
 
@@ -210,7 +226,8 @@ def estimate_vram_mb(entry: dict) -> int:
 
 def vram_budget_mb() -> int:
     """VRAM the LLM pool may fill, in MiB — total minus what the desktop needs.
-    0 when no NVIDIA GPU is detected, which disables budgeting entirely."""
+    0 when no GPU memory can be read (see detect_vram_gb), which disables
+    budgeting entirely."""
     total = detect_vram_gb() * 1024
     if total <= 0:
         return 0

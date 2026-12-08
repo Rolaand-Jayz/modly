@@ -1007,7 +1007,7 @@ export function setupIpcHandlers(pythonBridge: PythonBridge, getWindow: WindowGe
     return { total, used: total - free, available: free }
   })
 
-  // GPU memory (VRAM) — NVIDIA only via nvidia-smi
+  // GPU memory (VRAM): NVIDIA via nvidia-smi, AMD on Linux via amdgpu sysfs
   // (null on macOS, without NVIDIA, or when a sample times out).
   ipcMain.handle('system:gpuMemory', () => sampleGpuMemory())
 

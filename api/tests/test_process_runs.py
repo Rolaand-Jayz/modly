@@ -10,6 +10,7 @@ from unittest.mock import patch
 import services.generator_registry as registry
 from services import process_runs
 from services.media import ffmpeg
+from services.process_run_store import PROCESS_RUNS_FILENAME, process_run_store
 from services.process_extensions import (
     ProcessExtensionCancelled,
     ProcessExtensionError,
@@ -266,8 +267,9 @@ class ProcessRunTests(ExtensionFixture):
 
     def test_video_probe_run_reports_details(self):
         started = self.start("video/probe", {"path": self.relative})
-        self.assertEqual(sorted(started), ["created_at", "details", "error", "finished_at", "next", "output",
-                                           "process", "progress", "request_key", "reused", "run_id", "status", "step"])
+        self.assertEqual(sorted(started), ["created_at", "details", "error", "error_detail", "finished_at", "next",
+                                           "output", "outputs", "process", "progress", "request_key", "reused",
+                                           "run_id", "status", "step"])
         self.assertEqual(started["process"], "video/probe")
         self.assertIn(started["status"], ("pending", "running"))
         final = self.wait(started["run_id"])
@@ -327,6 +329,8 @@ class ProcessRunTests(ExtensionFixture):
         final = self.wait(started["run_id"])
         self.assertEqual(final["status"], "error")
         self.assertEqual(final["error"], "boom")
+        self.assertEqual(final["error_detail"], {"code": "failed", "message": "boom", "hint": None})
+        self.assertEqual(final["outputs"], [])
         self.assertNotEqual(final["progress"], 100)
         started = self.start("extension/js-fake", {})
         final = self.wait(started["run_id"])
@@ -502,6 +506,224 @@ class ProcessRunTests(ExtensionFixture):
         self.assertEqual(process_runs.list_recent(limit=2)[0]["run_id"], ids[-1])
         with patch.object(process_runs, "TERMINAL", ("done", "error", "cancelled")):
             self.assertEqual(sorted(recent[0]), sorted(process_runs.get(ids[0])))
+
+
+class DownloadConsentTests(ExtensionFixture):
+    """A headless request never starts a download the caller did not allow."""
+
+    drain = ProcessRunTests.drain
+    start = ProcessRunTests.start
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.drain)
+        (self.workspace / "Images").mkdir()
+        (self.workspace / "Images" / "a.png").write_bytes(process_runs.PLACEHOLDER_PNG)
+
+    def refused(self, process, payload):
+        with self.assertRaises(process_runs.ProcessRunError) as ctx:
+            self.start(process, payload, "consent")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "needs_download"))
+        self.assertIn("install set to true", ctx.exception.hint)
+        self.assertEqual(process_runs._runs, {})
+        self.assertEqual(process_runs._request_keys, {})
+        return ctx.exception.message
+
+    def test_an_image_op_that_needs_a_download_is_refused_before_it_is_queued(self):
+        from types import SimpleNamespace
+        from routers import image
+
+        class Requirement:
+            id, label = "test-model", "BiRefNet-lite model"
+            def is_ready(self): return False
+            def download_bytes(self): return 200_000_000
+            def install(self, progress): raise AssertionError("must not install")
+
+        op = SimpleNamespace(requirements=(Requirement(),))
+        with patch.object(image, "_get_op", lambda _op_id: op):
+            message = self.refused("image/remove_background", {"path": "Images/a.png"})
+        self.assertIn("BiRefNet-lite model, about 200 MB", message)
+
+    def model(self, downloaded):
+        from concurrent.futures import Future
+        from routers import generation
+        from services.generator_registry import generator_registry
+        submitted = []
+
+        def submit(*args, **kwargs):
+            submitted.append(args)
+            return Future()   # never finishes: only the hand-over is under test
+
+        for patcher in (
+            patch.object(generator_registry, "get_generator", return_value=object()),
+            patch.object(generator_registry, "get_manifest", return_value={"input": "image", "output": "mesh"}),
+            patch.object(generator_registry, "model_status", return_value={
+                "id": "fake/shape", "name": "Fake Shape", "downloaded": downloaded, "loaded": False}),
+            patch.object(generation._pinned_generation_executor, "submit", submit),
+            patch.object(generation, "record_job_filed", lambda *args, **kwargs: None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(generation._jobs.clear)
+        self.addCleanup(generation._cancel_events.clear)
+        return submitted
+
+    def test_a_model_that_is_not_downloaded_is_refused_unless_allowed(self):
+        submitted = self.model(downloaded=False)
+        message = self.refused("model/fake/shape", {"path": "Images/a.png"})
+        self.assertIn("Fake Shape", message)
+        self.assertEqual(submitted, [])
+        self.refused("model/fake/shape", {"path": "Images/a.png", "install": "true"})
+        allowed = self.start("model/fake/shape", {"path": "Images/a.png", "install": True})
+        self.assertEqual((allowed["status"], allowed["reused"]), ("pending", False))
+        self.assertEqual(len(submitted), 1)
+
+    def test_a_downloaded_model_needs_no_permission(self):
+        submitted = self.model(downloaded=True)
+        started = self.start("model/fake/shape", {"path": "Images/a.png"})
+        self.assertEqual(started["status"], "pending")
+        self.assertEqual(started["details"]["output_type"], "mesh")
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0][-1], "fake/shape")
+
+
+class KeptRunTests(ExtensionFixture):
+    """Runs are written to the workspace and read back after a restart."""
+
+    drain = ProcessRunTests.drain
+    start = ProcessRunTests.start
+    wait = ProcessRunTests.wait
+
+    def setUp(self):
+        super().setUp()
+        use_software_encoder(self)
+        self.clip = make_clip(self.workspace / "Videos" / "clip.mp4")
+        self.relative = "Videos/clip.mp4"
+        self.file = self.workspace / PROCESS_RUNS_FILENAME
+        process_run_store.start(lambda: self.file)
+        self.addCleanup(process_run_store.stop)
+        self.addCleanup(self.drain)
+
+    def restart(self, graceful=True):
+        """Forget everything in memory, as a new backend process would."""
+        self.drain()
+        if graceful:
+            process_run_store.stop()
+        process_run_store.start(lambda: self.file)
+
+    def test_a_finished_run_is_read_back_after_a_restart(self):
+        started = self.start("video/trim", {"path": self.relative, "params": {"start": 0, "end": 1}}, "trim-1")
+        final = self.wait(started["run_id"])
+        self.assertEqual(final["outputs"], [{"name": "result", **final["output"]}])
+        self.restart()
+        self.assertEqual(process_runs._runs, {})
+        self.assertEqual(process_runs.get(started["run_id"]), final)
+        self.assertEqual([run["run_id"] for run in process_runs.list_recent()], [started["run_id"]])
+        self.assertEqual(process_runs.cancel(started["run_id"]), {"cancelled": False, "status": "done"})
+
+    def test_a_request_key_is_recognised_after_a_restart(self):
+        first = self.start("video/probe", {"path": self.relative}, "probe-1")
+        final = self.wait(first["run_id"])
+        self.restart()
+        again = self.start("video/probe", {"path": self.relative}, "probe-1")
+        self.assertIs(again["reused"], True)
+        self.assertEqual({key: again[key] for key in final}, final)
+        self.assertEqual(process_runs._runs, {})   # nothing was started
+        with self.assertRaises(process_runs.ProcessRunError) as ctx:
+            self.start("video/trim", {"path": self.relative}, "probe-1")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "request_key_conflict"))
+        fresh = self.start("video/probe", {"path": self.relative}, "probe-2")
+        self.assertIs(fresh["reused"], False)
+        self.wait(fresh["run_id"])
+
+    def test_a_key_outlives_the_in_memory_purge(self):
+        first = self.start("video/probe", {"path": self.relative}, "old")
+        self.wait(first["run_id"])
+        process_runs._runs[first["run_id"]].finished_at = time.time() - process_runs.RUN_TTL_SECONDS - 1
+        again = self.start("video/probe", {"path": self.relative}, "old")
+        self.assertIs(again["reused"], True)
+        self.assertEqual(again["run_id"], first["run_id"])
+        self.assertEqual(process_runs._runs, {})
+
+    def test_a_run_cut_off_by_a_crash_reads_as_interrupted(self):
+        started = self.start("extension/sleeper", {}, "sleep-1")
+        deadline = time.monotonic() + 20
+        while process_runs.get(started["run_id"])["status"] != "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        while process_run_store.get(started["run_id"])["status"] != "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        on_disk = json.loads(self.file.read_text(encoding="utf-8"))["runs"]
+        self.assertEqual([(run["run_id"], run["status"]) for run in on_disk], [(started["run_id"], "running")])
+        # The crash: the file keeps saying "running"; a new process then opens it.
+        crashed = self.file.read_text(encoding="utf-8")
+        self.drain()
+        self.file.write_text(crashed, encoding="utf-8")
+        process_run_store._path_provider = None   # the old process is gone without stop()
+        process_run_store.start(lambda: self.file)
+        lost = process_runs.get(started["run_id"])
+        self.assertEqual(lost["status"], "interrupted")
+        self.assertEqual(lost["error_detail"]["code"], "interrupted")
+        self.assertIn("new request_key", lost["error_detail"]["hint"])
+        self.assertIsNone(lost["finished_at"])
+        self.assertIn("interrupted", process_runs.TERMINAL)
+        # The same key answers with the interrupted run: the caller decides to start over.
+        again = self.start("extension/sleeper", {}, "sleep-1")
+        self.assertEqual((again["reused"], again["status"]), (True, "interrupted"))
+        self.assertEqual(process_runs.cancel(started["run_id"]), {"cancelled": False, "status": "interrupted"})
+        self.assertEqual([run["status"] for run in process_runs.list_recent(status="interrupted")], ["interrupted"])
+        self.assertEqual(process_runs.list_recent(status="done"), [])
+
+    def test_a_graceful_stop_interrupts_what_was_running(self):
+        started = self.start("extension/sleeper", {})
+        deadline = time.monotonic() + 20
+        while process_runs.get(started["run_id"])["status"] != "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        while process_run_store.get(started["run_id"])["status"] != "running" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        process_run_store.stop()
+        process_run_store.start(lambda: self.file)
+        self.assertEqual(process_run_store.get(started["run_id"])["status"], "interrupted")
+
+    def test_live_and_kept_runs_are_listed_together_newest_first(self):
+        old = self.start("video/probe", {"path": self.relative})
+        self.wait(old["run_id"])
+        self.restart()
+        new = self.start("extension/quiet", {})
+        self.wait(new["run_id"])
+        self.assertEqual([run["run_id"] for run in process_runs.list_recent()], [new["run_id"], old["run_id"]])
+        self.assertEqual(len(process_runs.list_recent(limit=1)), 1)
+
+    def test_a_refused_request_is_not_kept(self):
+        with self.assertRaises(process_runs.ProcessRunError) as ctx:
+            self.start("video/probe", {"path": "Videos/missing.mp4"}, "bad")
+        self.assertEqual(ctx.exception.code, "not_found")
+        self.assertEqual(ctx.exception.detail()["message"], ctx.exception.message)
+        self.assertEqual(process_run_store.list(), [])
+        self.assertIsNone(process_run_store.find_by_request_key("bad"))
+
+    def test_failures_carry_a_code(self):
+        with patch.object(ffmpeg, "find_tool", side_effect=ffmpeg.FfmpegUnavailableError("ffmpeg was not found")):
+            started = self.start("video/trim", {"path": self.relative, "params": {"start": 0, "end": 1}})
+            final = self.wait(started["run_id"])
+        self.assertEqual(final["status"], "error")
+        self.assertEqual(final["error_detail"]["code"], "ffmpeg_missing")
+        self.assertIn("MODLY_FFMPEG", final["error_detail"]["hint"])
+        self.assertEqual(process_run_store.get(started["run_id"])["error_detail"], final["error_detail"])
+        cases = [
+            (process_runs.ProcessRunError(409, "needs it", code="needs_download", hint="ask"), "needs_download", "ask"),
+            (process_runs.ProcessRunError(400, "bad"), "invalid_input", None),
+            (process_runs.ProcessRunError(500, "odd"), "failed", None),
+            (process_runs.WorkspacePathError(400, "wrong_type", "not a video"), "wrong_type", None),
+            (process_runs.HTTPException(404, "gone"), "not_found", None),
+            (process_runs.HTTPException(400, {"code": "too_large", "message": "big"}), "too_large", None),
+            (ffmpeg.FfmpegError("exit 1"), "ffmpeg_failed", None),
+            (RuntimeError("boom"), "failed", None),
+        ]
+        for exc, code, hint in cases:
+            with self.subTest(code=code):
+                detail = process_runs._error_detail(exc)
+                self.assertEqual((detail["code"], detail["hint"]), (code, hint))
+                self.assertTrue(detail["message"])
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import services.generator_registry as registry
+from services.child_processes import tied_to_parent
 
 API_DIR = Path(__file__).resolve().parent.parent
 ProgressCallback = Callable[[int, str], None]
@@ -150,6 +151,7 @@ def run_process_extension(
             "WORKSPACE_DIR": workspace,
             "TEMP_DIR": temp_dir,
         },
+        **tied_to_parent(),
     )
     errors: list[str] = []
     drain = threading.Thread(target=lambda: errors.append(process.stderr.read()), daemon=True)

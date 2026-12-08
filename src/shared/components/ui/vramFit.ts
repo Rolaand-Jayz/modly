@@ -1,7 +1,7 @@
 /**
  * "Does this model fit in VRAM?" verdict, computed from the model's estimated
  * footprint against the detected VRAM. Only meaningful on GPUs we can measure
- * (NVIDIA via nvidia-smi); returns null otherwise so no misleading badge shows
+ * (NVIDIA via nvidia-smi, AMD on Linux via amdgpu); returns null otherwise so no misleading badge shows
  * on Vulkan/CPU where `vramGb` is unknown.
  */
 export interface VramFit {

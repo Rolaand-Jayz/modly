@@ -641,6 +641,9 @@ class ProcessCommandTests(unittest.TestCase):
         cases = [
             ({"run_id": "run-1", "status": "error", "error": "path not found: Inputs/a.mp4"}, "PROCESS_RUN_FAILED", "path not found"),
             ({"run_id": "run-1", "status": "cancelled"}, "PROCESS_RUN_CANCELLED", "cancelled"),
+            ({"run_id": "run-1", "status": "interrupted", "error": "Interrupted: Modly stopped before this run finished",
+              "error_detail": {"code": "interrupted", "message": "Interrupted", "hint": "Start again"}},
+             "PROCESS_RUN_INTERRUPTED", "new --request-key"),
         ]
         for status, code, text in cases:
             with self.subTest(code=code):
@@ -649,6 +652,51 @@ class ProcessCommandTests(unittest.TestCase):
                     agent._cmd_op("video")(self._args(op="trim"))
                 self.assertEqual(ctx.exception.code, code)
                 self.assertIn(text, ctx.exception.message)
+                self.assertEqual(ctx.exception.detail, status.get("error_detail"))
+
+    def test_error_details_from_modly_reach_the_printed_failure(self) -> None:
+        self.assertEqual(agent._error_object('{"detail": "x", "error": {"code": "needs_download", "hint": "ask"}}'),
+                         {"code": "needs_download", "hint": "ask"})
+        for body in ("not json", '{"detail": "plain"}', '{"error": "text"}', '{"error": {"message": "no code"}}', "[]"):
+            self.assertIsNone(agent._error_object(body), body)
+        failed = {"run_id": "run-1", "status": "error", "error": "boom",
+                  "error_detail": {"code": "ffmpeg_missing", "message": "boom", "hint": "Install ffmpeg"}}
+        fake = self._fake([failed], [])
+        out = io.StringIO()
+        with patch.object(agent, "_request_json", fake), redirect_stdout(out):
+            code = agent.main(["--compact", "video", "trim", "Inputs/a.mp4", "--poll", "0"])
+        printed = json.loads(out.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual((printed["code"], printed["detail"]["code"], printed["detail"]["hint"]),
+                         ("PROCESS_RUN_FAILED", "ffmpeg_missing", "Install ffmpeg"))
+
+    def test_process_run_list_and_system_status(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_request(method: str, url: str, *, timeout: float, data: bytes | None = None, **_: object) -> object:
+            calls.append((method, url, None))
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            if "/process-runs?" in url:
+                return {"runs": [{"run_id": "run-1", "status": "interrupted"}]}
+            if url.endswith("/system/status"):
+                return {"gpu": {"primary": {"available_gb": 10.0}}}
+            raise AssertionError(url)
+
+        out = io.StringIO()
+        with patch.object(agent, "_request_json", fake_request), redirect_stdout(out):
+            agent.cmd_process_run_list(self._args(status="interrupted", limit=5))
+            agent.cmd_process_run_list(self._args(status=None, limit=20))
+            agent.cmd_system_status(self._args())
+        listed, _, system = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(listed["runs"], [{"run_id": "run-1", "status": "interrupted"}])
+        self.assertEqual(system["system"]["gpu"]["primary"]["available_gb"], 10.0)
+        urls = [url for _, url, _ in calls if not url.endswith("/health")]
+        self.assertEqual(urls, [
+            "http://example.test/process-runs?limit=5&status=interrupted",
+            "http://example.test/process-runs?limit=20",
+            "http://example.test/system/status",
+        ])
 
     def test_no_wait_returns_the_commands_that_pick_the_run_up(self) -> None:
         calls: list[tuple[str, str, object]] = []
@@ -733,6 +781,9 @@ class ProcessCommandTests(unittest.TestCase):
             ["assets", "list", "--type", "video", "--since", "1.5"],
             ["assets", "import", "clip.mov"],
             ["process-run", "wait", "abc", "--progress"],
+            ["process-run", "list", "--status", "interrupted", "--limit", "5"],
+            ["process-run", "list"],
+            ["system", "status"],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
