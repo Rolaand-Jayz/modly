@@ -42,6 +42,15 @@ test('a bounded float keeps its declared step', () => {
   assert.equal(control.step, 0.05)
 })
 
+test('a json param is edited as JSON text', () => {
+  const cuts = paramControl({ id: 'cuts', type: 'json', default: [] })
+  assert.equal(cuts.kind, 'text')
+  assert.equal(cuts.defaultValue, '')
+  const axis = paramControl({ id: 'axis', type: 'json', default: [0, 1, 0] })
+  assert.equal(axis.kind, 'text')
+  assert.equal(axis.defaultValue, '[0,1,0]')
+})
+
 test('a range spanning three orders of magnitude uses a log slider', () => {
   const faces = paramControl({ id: 'target_faces', type: 'int', default: 10000, min: 100, max: 1000000 })
   assert.ok(faces.kind === 'slider')

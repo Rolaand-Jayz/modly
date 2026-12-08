@@ -1,6 +1,7 @@
 """Unified mesh operation registry used by the API and workflow nodes."""
 
 from .builtin import BUILTIN_MESH_OPS
+from .parts_ops import PART_OPS
 from .registry import MeshOpsRegistry
 from .types import (
     AgentTool,
@@ -13,7 +14,7 @@ from .types import (
 )
 
 
-mesh_ops_registry = MeshOpsRegistry(BUILTIN_MESH_OPS)
+mesh_ops_registry = MeshOpsRegistry((*BUILTIN_MESH_OPS, *PART_OPS))
 
 __all__ = [
     "AgentTool",

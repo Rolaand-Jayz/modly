@@ -34,12 +34,22 @@ class MeshOpsRegistryTests(unittest.TestCase):
                 "prepare_for_printing",
                 "prepare_for_game",
                 "prepare_for_web",
+                "to_clay",
+                "list_parts",
+                "make_solid",
+                "split_parts",
+                "cut_parts",
+                "add_joint",
+                "replace_part",
+                "mirror_part",
+                "assemble_parts",
+                "remove_parts",
             ],
         )
         for description in descriptions:
             self.assertIn(
                 description["category"],
-                {"repair", "optimization", "analysis", "transform", "presets"},
+                {"repair", "optimization", "analysis", "transform", "presets", "parts"},
             )
             self.assertFalse(description["destructive"])
             self.assertTrue(description["undoable"])
@@ -210,3 +220,17 @@ class MeshOpsRegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OpOutputNameTests(unittest.TestCase):
+    def test_a_chain_of_ops_keeps_the_original_name_and_the_latest_op(self) -> None:
+        from routers.optimize import op_output_stem
+
+        stem = op_output_stem("jonnie_to_clay_cd0dde9e_cut_parts_0d9d963a_add_joint_30eca6dc", "add_joint")
+        self.assertRegex(stem, r"^jonnie_add_joint_[0-9a-f]{8}$")
+        self.assertRegex(op_output_stem("robot_sculpt_0a1b2c3d", "decimate"), r"^robot_decimate_[0-9a-f]{8}$")
+
+    def test_a_name_of_the_users_own_is_kept(self) -> None:
+        from routers.optimize import op_output_stem
+
+        self.assertRegex(op_output_stem("figure_scan_20261207", "repair"), r"^figure_scan_20261207_repair_[0-9a-f]{8}$")

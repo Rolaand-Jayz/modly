@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -199,14 +200,24 @@ def list_mesh_operations():
     return mesh_ops_registry.describe()
 
 
+def op_output_stem(stem: str, op_name: str) -> str:
+    """`figure_cut_parts_1a2b3c4d` + add_joint -> `figure_add_joint_<new>`: a chain
+    of ops keeps the original name plus the latest op, instead of growing until it
+    passes the 255-byte file name limit. Only tags of real ops are dropped, so a
+    name of the user's own (`scan_20261207`) is kept."""
+    from services.mesh_ops import mesh_ops_registry as known
+
+    ops = sorted({op["id"] for op in known.describe()} | {op_name, "sculpt", "xf"}, key=len, reverse=True)
+    tag = re.compile(r"(?:_(?:" + "|".join(map(re.escape, ops)) + r")_[0-9a-f]{8})+$")
+    base = tag.sub("", stem) or stem
+    return f"{base}_{op_name}_{uuid.uuid4().hex[:8]}"
+
+
 @router.post("/op/{op_name}")
 def run_mesh_operation(op_name: str, body: MeshOpRequest):
     input_path = _resolve_input_path(body.path)
     # Next to the input, like the dedicated edit routes; analysis ops ignore it.
-    output_path = _operation_output_path(
-        input_path,
-        f"{input_path.stem}_{op_name}_{uuid.uuid4().hex[:8]}.glb",
-    )
+    output_path = _operation_output_path(input_path, f"{op_output_stem(input_path.stem, op_name)}.glb")
     return _operation_response(
         _run_operation(op_name, input_path, body.params, output_path)
     )

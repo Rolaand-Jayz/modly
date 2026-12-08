@@ -1288,6 +1288,8 @@ def _run_payload(args: argparse.Namespace) -> dict[str, Any]:
         payload["path"] = args.path
     if getattr(args, "text", None):
         payload["text"] = args.text
+    if getattr(args, "mesh", None):
+        payload["mesh_path"] = args.mesh
     if getattr(args, "install", False):
         payload["install"] = True
     return payload
@@ -1298,7 +1300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_op(family: str):
-    """`video <op> <path>` and `image <op> <path>`: `<op>` may use dashes."""
+    """`video|image|mesh <op> <path>`: `<op>` may use dashes."""
     def command(args: argparse.Namespace) -> int:
         operation = args.op.replace("-", "_")
         if operation == "ops":
@@ -1535,10 +1537,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("process", help="Process id from `capability list`, e.g. video/trim or extension/video-tools/stabilize")
     run.add_argument("path", nargs="?", help="Workspace-relative input path")
     run.add_argument("--text", help="Text input (a prompt), for processes that take text")
+    run.add_argument("--mesh", help="Workspace-relative mesh, for models that take an image and a mesh (model/direct3d-v3/refine)")
     _add_run_options(run)
     run.set_defaults(func=cmd_run)
 
-    for family, noun in (("video", "video"), ("image", "image")):
+    for family, noun in (("video", "video"), ("image", "image"), ("mesh", "mesh / character-parts")):
         op_parser = sub.add_parser(family, help=f"Run a {noun} operation: `{family} ops` lists them, `{family} <op> <path>` runs one")
         op_parser.add_argument("op", help="`ops`, or an operation id (dashes allowed: extract-frames)")
         op_parser.add_argument("path", nargs="?", help="Workspace-relative input path")

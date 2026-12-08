@@ -16,6 +16,11 @@ scipy>=1.10
 # trimesh decodes glTF images with Pillow. Optional for trimesh: without it,
 # every op that reloads a mesh silently drops its textures.
 Pillow>=10.0
+# Character parts (cut, joints, solids): manifold3d does the booleans
+# (Apache-2.0); scikit-image runs the voxel remesh fallback for meshes that
+# can't be repaired into a closed solid.
+manifold3d>=3.0
+scikit-image>=0.22
 
 # Model downloads (HuggingFace)
 huggingface_hub>=0.27.0

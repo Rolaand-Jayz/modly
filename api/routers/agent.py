@@ -46,6 +46,9 @@ def _agent_param(schema: dict, description: str) -> dict:
     prop: dict = {"type": _JSON_TYPES.get(kind, "string")}
     if kind == "string_list":
         prop = {"type": "array", "items": {"type": "string"}}
+    if kind == "json":
+        # Lists of points or objects (cuts, parts, [x,y,z]): any JSON value.
+        prop = {}
     if kind == "select":
         values = [option["value"] for option in schema.get("options", [])]
         # A select of numbers (a resolution list) must be sent as numbers.

@@ -103,6 +103,13 @@ export function paramControl(schema: MeshOpParamSchema): ParamControl {
     return { ...base, kind: 'number', min, max, step, integer, defaultValue: numericDefault }
   }
 
+  if (type === 'json') {
+    // Lists and objects (cut lists, [x,y,z] points) are edited as JSON text;
+    // the backend parses a JSON string the same as a JSON value.
+    const empty = schema.default == null || (Array.isArray(schema.default) && schema.default.length === 0)
+    return { ...base, kind: 'text', defaultValue: empty ? '' : JSON.stringify(schema.default) }
+  }
+
   return { ...base, kind: 'text', defaultValue: schema.default == null ? '' : String(schema.default) }
 }
 

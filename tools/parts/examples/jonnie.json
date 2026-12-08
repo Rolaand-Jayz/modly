@@ -1,0 +1,293 @@
+{
+  "_comment": "Jonnie (Rodin 2.5 base, 1.9 m, glTF Y up, facing +Z) as a GI Joe-style figure: 11 parts, 10 joints. Points are in metres; normals point from the body into the part being cut off.",
+  "source": "Inputs/jonnie.glb",
+  "clay": true,
+  "cuts": [
+    {
+      "name": "head",
+      "from": "body",
+      "point": [
+        0,
+        1.62,
+        -0.02
+      ],
+      "normal": [
+        0,
+        1,
+        0
+      ],
+      "radius": 0.15
+    },
+    {
+      "name": "L_upper_arm",
+      "from": "body",
+      "point": [
+        0.215,
+        1.4,
+        -0.06
+      ],
+      "normal": [
+        1,
+        0,
+        0
+      ],
+      "limits": [
+        {
+          "point": [
+            0,
+            0.8,
+            0
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "R_upper_arm",
+      "from": "body",
+      "point": [
+        -0.215,
+        1.4,
+        -0.06
+      ],
+      "normal": [
+        -1,
+        0,
+        0
+      ],
+      "limits": [
+        {
+          "point": [
+            0,
+            0.8,
+            0
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "L_forearm",
+      "from": "L_upper_arm",
+      "point": [
+        0.266,
+        1.2334,
+        -0.0568
+      ],
+      "normal": [
+        0.3923,
+        -0.9182,
+        0.0554
+      ],
+      "radius": 0.09
+    },
+    {
+      "name": "R_forearm",
+      "from": "R_upper_arm",
+      "point": [
+        -0.266,
+        1.2334,
+        -0.0568
+      ],
+      "normal": [
+        -0.3923,
+        -0.9182,
+        0.0554
+      ],
+      "radius": 0.09
+    },
+    {
+      "name": "pelvis",
+      "from": "body",
+      "point": [
+        0,
+        1.1,
+        0
+      ],
+      "normal": [
+        0,
+        -1,
+        0
+      ],
+      "radius": 0.3
+    },
+    {
+      "name": "L_thigh",
+      "from": "pelvis",
+      "point": [
+        0.11,
+        0.84,
+        0
+      ],
+      "normal": [
+        0,
+        -1,
+        0
+      ],
+      "radius": 0.12,
+      "limits": [
+        {
+          "point": [
+            0.0,
+            0,
+            0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "R_thigh",
+      "from": "pelvis",
+      "point": [
+        -0.11,
+        0.84,
+        0
+      ],
+      "normal": [
+        0,
+        -1,
+        0
+      ],
+      "radius": 0.12,
+      "limits": [
+        {
+          "point": [
+            0.0,
+            0,
+            0
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "L_shin",
+      "from": "L_thigh",
+      "point": [
+        0.1621,
+        0.615,
+        -0.0083
+      ],
+      "normal": [
+        -0.0681,
+        -0.9899,
+        0.1242
+      ],
+      "radius": 0.12
+    },
+    {
+      "name": "R_shin",
+      "from": "R_thigh",
+      "point": [
+        -0.1621,
+        0.615,
+        -0.0083
+      ],
+      "normal": [
+        0.0681,
+        -0.9899,
+        0.1242
+      ],
+      "radius": 0.12
+    }
+  ],
+  "joints": [
+    {
+      "parent": "body",
+      "child": "head",
+      "type": "ball",
+      "name": "neck"
+    },
+    {
+      "parent": "body",
+      "child": "L_upper_arm",
+      "type": "ball_swivel",
+      "name": "L_shoulder"
+    },
+    {
+      "parent": "body",
+      "child": "R_upper_arm",
+      "type": "ball_swivel",
+      "name": "R_shoulder"
+    },
+    {
+      "parent": "L_upper_arm",
+      "child": "L_forearm",
+      "type": "hinge",
+      "name": "L_elbow",
+      "hinge_axis": [
+        0.9196,
+        0.3929,
+        0
+      ]
+    },
+    {
+      "parent": "R_upper_arm",
+      "child": "R_forearm",
+      "type": "hinge",
+      "name": "R_elbow",
+      "hinge_axis": [
+        0.9196,
+        -0.3929,
+        0
+      ]
+    },
+    {
+      "parent": "body",
+      "child": "pelvis",
+      "type": "swivel",
+      "name": "waist"
+    },
+    {
+      "parent": "pelvis",
+      "child": "L_thigh",
+      "type": "ball_swivel",
+      "name": "L_hip"
+    },
+    {
+      "parent": "pelvis",
+      "child": "R_thigh",
+      "type": "ball_swivel",
+      "name": "R_hip"
+    },
+    {
+      "parent": "L_thigh",
+      "child": "L_shin",
+      "type": "hinge",
+      "name": "L_knee",
+      "hinge_axis": [
+        0.9976,
+        -0.0687,
+        0
+      ]
+    },
+    {
+      "parent": "R_thigh",
+      "child": "R_shin",
+      "type": "hinge",
+      "name": "R_knee",
+      "hinge_axis": [
+        0.9976,
+        0.0687,
+        0
+      ]
+    }
+  ]
+}

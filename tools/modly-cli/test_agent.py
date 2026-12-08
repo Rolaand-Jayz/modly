@@ -774,10 +774,12 @@ class ProcessCommandTests(unittest.TestCase):
         parser = agent.build_parser()
         cases = [
             ["video", "ops"],
+            ["mesh", "cut-parts", "Parts/figure.glb", "--set", 'cuts=[{"name":"head","point":[0,1.6,0],"normal":[0,1,0]}]'],
             ["video", "extract-frames", "Inputs/a.mp4", "--set", "fps=2", "--set", "start=1"],
             ["image", "crop", "Images/a.png", "--params-json", "{}", "--no-wait"],
             ["run", "extension/video-tools/stabilize", "Inputs/a.mp4", "--install", "--timeout", "30"],
             ["run", "model/some-model", "--text", "a red chair"],
+            ["run", "model/direct3d-v3/refine", "Inputs/front.png", "--mesh", "Inputs/coarse.glb", "--set", "resolution=1024"],
             ["assets", "list", "--type", "video", "--since", "1.5"],
             ["assets", "import", "clip.mov"],
             ["process-run", "wait", "abc", "--progress"],
@@ -788,6 +790,15 @@ class ProcessCommandTests(unittest.TestCase):
         for argv in cases:
             with self.subTest(argv=argv):
                 self.assertTrue(callable(parser.parse_args(argv).func))
+
+
+class RunPayloadTests(unittest.TestCase):
+    def test_mesh_goes_in_as_mesh_path(self) -> None:
+        args = SimpleNamespace(params_json=None, params_file=None, set=["resolution=1024"], path="Inputs/front.png",
+                               text=None, mesh="Inputs/coarse.glb", install=False)
+        self.assertEqual(agent._run_payload(args), {
+            "params": {"resolution": 1024}, "path": "Inputs/front.png", "mesh_path": "Inputs/coarse.glb",
+        })
 
 
 class ParserTests(unittest.TestCase):

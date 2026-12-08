@@ -222,6 +222,75 @@ python tools/modly-cli/agent.py --compact video to-webm Videos/shaky-stabilized-
 python tools/modly-cli/agent.py --compact video to-gif Videos/shaky-stabilized-<stamp>.mp4 --set width=480 --set fps=12
 ```
 
+## Character Parts (toy figures)
+
+These mesh operations turn one solid character into separate parts with real toy joints (ball, swivel, hinge, ball-and-swivel), strip textures back to clay, and swap or mirror single parts. Like everything else, each one writes a new file and never changes its input. A **parts file** is a GLB with one scene node per part; each node's origin is that part's pivot, and the scene's `modly_parts` extras record parents, pivots, axes and joints, so later steps (and any glTF tool) see the hierarchy.
+
+```bash
+python tools/modly-cli/agent.py mesh ops                       # all mesh ops; category "parts" is this set
+python tools/modly-cli/agent.py mesh list-parts Parts/figure.glb
+python tools/modly-cli/agent.py mesh to-clay Inputs/textured.glb --set color=#B8B4AC
+```
+
+| Op | What it does | Key params |
+| --- | --- | --- |
+| `to_clay` | Drop every texture and colour; one plain clay material. For models whose texture "colours outside the lines". | `color`, `roughness` |
+| `list_parts` | Parts (faces, closed or not, bounds, centre, size) plus recorded pivots and joints. Read-only. | |
+| `make_solid` | Make every part a closed solid: weld, then repair, then voxel remesh as a last resort. | `voxel_fallback`, `voxel_resolution` |
+| `split_parts` | Split into separate parts by connected pieces. | `mode`, `min_faces` |
+| `cut_parts` | Cut parts off at planes, cap the cuts so every part is closed. | `cuts` (list) |
+| `add_joint` | Join a parent and child part with a joint built into the geometry, and record it. | `parent`, `child`, `type`, `hinge_axis`, `radius_ratio`, `clearance` |
+| `replace_part` | Put another mesh in place of a part (a new head), scaled and placed to fit it. | `part`, `mesh_path`, `fit`, `anchor`, `offset` |
+| `mirror_part` | Mirror a part across a plane as a new part (fix one hand, mirror it for the other). | `part`, `new_name`, `axis`, `plane` |
+| `assemble_parts` | Merge several parts files or meshes into one parts file. | `parts` (list) |
+| `remove_parts` | Drop parts by name. | `parts` (list) |
+
+Coordinates are glTF: **Y up, the figure faces +Z, units as in the file** (Rodin and most generators: metres, about 1.9 tall). Read sizes with `list_parts` before choosing cut points.
+
+**A cut** is `{"name", "from", "point", "normal", "radius", "length", "limits"}`:
+- `point` and `normal` define the cut plane; the normal points **from the body into the part being cut off** (up for a head, down for a leg, outwards for an arm).
+- `radius` (and `length`) only choose which pieces past the plane belong to the new part: pieces touching the plane within `radius` of `point`. Everything else past the plane stays with the body, so a hand resting on a hip is not cut off with the leg.
+- `limits` is a list of extra half-spaces `{"point", "normal"}` the part must lie in, e.g. `x > 0` for the left thigh, or `y > 0.8` so an arm cut doesn't take the legs.
+- `from` is the part to cut from (default the first part). Cut parents before children: arm before forearm.
+- Loose islands left floating after a cut go to the side they are closest to; the result lists them in `warnings`.
+
+**A joint** goes between a `parent` and the `child` that was cut from it, centred on the cut face (`center_on_cut`). `ball`: a ball on the child in a socket in the parent (neck). `swivel`: a peg that turns about the cut normal (waist, wrists). `hinge`: a knuckle and a separate `<name>_pin` part, turning about `hinge_axis` (elbows, knees; give an axis across the limb, roughly left-right). `ball_swivel`: a ball plus a swivel cut (shoulders, hips). `radius_ratio` (default 0.55 of the cut face's inner radius) sizes it, and `clearance` (default 4%) is the gap for printing.
+
+Build a whole figure from one spec, check it, and pose it:
+
+```bash
+python tools/parts/build_figure.py tools/parts/examples/jonnie.json --api "$MODLY_API_URL"
+blender -b -P tools/parts/render_parts.py -- <workspace>/<relative_path> /tmp/fig
+blender -b -P tools/parts/render_parts.py -- <workspace>/<relative_path> /tmp/fig_pose tools/parts/examples/pose_test.json
+```
+
+`build_figure.py` runs `to_clay`, `cut_parts`, any `replace_part`/`mirror_part` steps and then each joint as `mesh/<op>` runs, and prints the final `relative_path` with its parts and joints. `examples/jonnie.json` is a full 11-part, 10-joint figure (neck, shoulders, elbows, waist, hips, knees) to copy from. The renders colour each part differently; the pose file turns parts about their pivots (`{"head": [0, 0, 30]}`, degrees), so a bad cut or a joint in the wrong place shows at once. A full 2M-face figure takes about 35 s.
+
+### Recipes
+
+Swap in a new head made elsewhere (Rodin, TripoSG): import it, cut the old head off, replace it, then joint it:
+
+```bash
+python tools/modly-cli/agent.py assets import ~/heads/new_head.glb
+python tools/modly-cli/agent.py mesh replace-part Parts/figure_cut.glb --set part=head --set mesh_path=Inputs/new_head.glb --set fit=height --set anchor=bottom
+python tools/modly-cli/agent.py mesh add-joint <result> --set parent=body --set child=head --set type=ball --set name=neck
+```
+
+`fit=height` scales the new head to the old head's height (`bbox` matches all three sizes, `none` keeps its size, `scale_factor` adjusts after). `anchor=bottom` puts its base on the neck cut. `offset=[x,y,z]` nudges it. If the new head's file is Z up, add `--set up=z`.
+
+Better hands: cut each hand at the wrist (`normal` along the forearm), make one good hand as its own model (an image edit of the hand, then a 3D model of just that hand), `replace_part` it in, then `mesh mirror-part <file> --set part=L_hand --set new_name=R_hand`: a `new_name` that already exists is replaced in place and keeps its parent (the right forearm). Joint the wrists with `swivel` or `ball`.
+
+A prop (sword, gun): generate it from an image as its own model, `to_clay`, then `assemble_parts` with the figure if it should ship in one file.
+
+Refine a rough model with Direct3D-V3 (it re-sculpts the mesh from a front image, adding surface detail while keeping the shape): the model takes the image as `path` and the mesh as `--mesh`:
+
+```bash
+python tools/modly-cli/agent.py run model/direct3d-v3/refine Inputs/front.png --mesh Inputs/coarse.glb --set resolution=1024 --set target_faces=800000 --timeout 40
+python tools/modly-cli/agent.py process-run wait <run_id> --timeout 40      # repeat until done
+```
+
+The front image should show the same pose as the mesh, facing the camera. The refined mesh comes back in the input's own position and size (`keep_input_frame`), so it lines up with the original. It is one solid with no texture: refine first, then cut and joint. Expect about 10 minutes on a 16 GB GPU, most of it loading.
+
 ## MCP Server
 
 `api/mcp_server.py` offers the same surface to MCP clients over stdio: `modly_catalog`, `modly_list_assets`, `modly_import_file`, `modly_run`, `modly_run_status`, `modly_cancel_run`, and one tool per operation built from the running app's catalog (`modly_video_trim`, `modly_image_crop`, `modly_mesh_prepare_for_web`, ...). Tool results are the same run JSON as above. Every run tool takes `request_key` (same meaning as `--request-key`) and `wait_seconds`, which is capped at 45: a longer run answers with `status: running`, its `run_id` and a hint to call `modly_run_status`. `modly_list_runs` and `modly_system_status` match `process-run list` and `system status`. A refused request comes back as `{status: "refused", http_status, error: {code, message, hint}}`.

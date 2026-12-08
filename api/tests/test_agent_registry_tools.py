@@ -78,6 +78,18 @@ class RegistryToolSchemaTests(unittest.TestCase):
 
         self.assertEqual(props["n"]["type"], "integer")
 
+    def test_json_params_accept_any_json_value(self) -> None:
+        op = MeshOp(
+            id="cut", label="Cut", fn=_noop, category="x",
+            params_schema=({"id": "cuts", "type": "json", "default": []},),
+            agent=AgentTool(description="Cut.", params={"cuts": "List of cuts."}),
+        )
+
+        props = _tool(agent.registry_tools(MeshOpsRegistry([op])), "cut")["parameters"]["properties"]
+
+        self.assertNotIn("type", props["cuts"])
+        self.assertTrue(props["cuts"]["description"].startswith("List of cuts."))
+
     def test_ops_without_an_agent_spec_are_not_tools(self) -> None:
         self.assertNotIn("hidden", _names(agent.registry_tools(self.registry)))
 
