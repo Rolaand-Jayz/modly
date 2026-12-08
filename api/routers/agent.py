@@ -5,8 +5,10 @@ local llama.cpp server or any OpenAI-compatible provider.
 import asyncio
 import json
 import os
+import time
 import uuid
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -16,16 +18,19 @@ from pydantic import BaseModel, Field
 from services import llm_server
 from services import ollama_health as ollama_health_service
 from services.llm_server import llama_pool
+from services.image_ops import image_ops_registry
 from services.mesh_ops import MeshOp, MeshOpNotFoundError, MeshOpsRegistry, mesh_ops_registry
+from services.video_ops import video_ops_registry
 
 router = APIRouter(prefix="/agent", tags=["agent"])
 
 # Set by Electron: the port moves off 8765 when another program holds it.
 MODLY_API = os.environ.get("MODLY_API_URL", "http://127.0.0.1:8765").rstrip("/")
 
-# Mesh operations reach the chat through the registry: an op declared with an
-# `agent` spec becomes a tool, with no change here.
-_JSON_TYPES = {"int": "integer", "float": "number", "boolean": "boolean", "select": "string"}
+# Mesh, image and video operations reach the chat through their registries: an
+# op declared with an `agent` spec becomes a tool, with no change here.
+_JSON_TYPES = {"int": "integer", "float": "number", "boolean": "boolean", "select": "string", "string": "string"}
+_MESH_PATH_HELP = "Workspace-relative path to the mesh file. Use get_mesh_info to obtain it."
 
 
 def _show(value) -> str:
@@ -37,9 +42,16 @@ def _show(value) -> str:
 
 
 def _agent_param(schema: dict, description: str) -> dict:
-    prop: dict = {"type": _JSON_TYPES.get(schema.get("type"), "string")}
-    if schema.get("type") == "select":
-        prop["enum"] = [option["value"] for option in schema.get("options", [])]
+    kind = schema.get("type")
+    prop: dict = {"type": _JSON_TYPES.get(kind, "string")}
+    if kind == "string_list":
+        prop = {"type": "array", "items": {"type": "string"}}
+    if kind == "select":
+        values = [option["value"] for option in schema.get("options", [])]
+        # A select of numbers (a resolution list) must be sent as numbers.
+        if values and all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            prop["type"] = "integer"
+        prop["enum"] = values
     hints = []
     if "min" in schema and "max" in schema:
         hints.append(f"range {_show(schema['min'])}–{_show(schema['max'])}")
@@ -53,24 +65,29 @@ def _agent_required(op: MeshOp) -> list[str]:
     return ["path", *op.agent.required]
 
 
-def registry_tools(registry: MeshOpsRegistry) -> list[dict]:
-    """The function-calling schema of every op the registry exposes to the agent."""
+def registry_tools(
+    registry, *, prefix: str = "", path_help: str = _MESH_PATH_HELP, extra: Optional[dict] = None,
+) -> list[dict]:
+    """The function-calling schema of every op the registry exposes to the agent.
+
+    `prefix` goes before the op id to make the tool name (image and video ops
+    share ids such as "resize" and "crop" with other tools); `extra` adds
+    properties every tool of the family takes.
+    """
     tools = []
     for op in registry:
         if op.agent is None:
             continue
         schemas = {schema["id"]: schema for schema in op.params_schema}
         properties = {
-            "path": {
-                "type": "string",
-                "description": "Workspace-relative path to the mesh file. Use get_mesh_info to obtain it.",
-            },
+            "path": {"type": "string", "description": path_help},
             **{pid: _agent_param(schemas[pid], text) for pid, text in op.agent.params.items()},
+            **(extra or {}),
         }
         tools.append({
             "type": "function",
             "function": {
-                "name": op.id,
+                "name": f"{prefix}{op.id}",
                 "description": op.agent.description,
                 "parameters": {"type": "object", "properties": properties, "required": _agent_required(op)},
             },
@@ -78,7 +95,7 @@ def registry_tools(registry: MeshOpsRegistry) -> list[dict]:
     return tools
 
 
-def registry_tool_lines(registry: MeshOpsRegistry) -> str:
+def registry_tool_lines(registry, *, prefix: str = "") -> str:
     """The system prompt's entries for the ops the registry exposes to the agent."""
     lines = []
     for op in registry:
@@ -86,8 +103,40 @@ def registry_tool_lines(registry: MeshOpsRegistry) -> str:
             continue
         required = _agent_required(op)
         args = ["path", *(pid if pid in required else f"{pid}?" for pid in op.agent.params)]
-        lines.append(f"- **{op.id}({', '.join(args)})** — {op.agent.description}")
+        lines.append(f"- **{prefix}{op.id}({', '.join(args)})** — {op.agent.description}")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class OpFamily:
+    """One ops registry as the chat sees it."""
+
+    registry: Any
+    process: str          # the process-run family: "mesh", "image" or "video"
+    prefix: str = ""      # put before the op id to make the tool name
+    path_help: str = _MESH_PATH_HELP
+    extra: Optional[dict] = None
+
+
+# Image and video ops run as process runs: they can take minutes, and a run
+# reports progress and survives the chat's tool timeout.
+IMAGE_FAMILY = OpFamily(
+    image_ops_registry, "image", prefix="image_",
+    path_help="Workspace-relative path to the image file. Use list_assets with type image to find it.",
+    extra={"install": {
+        "type": "boolean",
+        "description": "Set true only after the user agreed to the one-time download this tool said it needs.",
+    }},
+)
+VIDEO_FAMILY = OpFamily(
+    video_ops_registry, "video", prefix="video_",
+    path_help=(
+        "Workspace-relative path to the input: a video file, or for video_frames_to_video the frames folder. "
+        "Use list_assets to find it."
+    ),
+)
+MESH_FAMILY = OpFamily(mesh_ops_registry, "mesh")
+RUN_FAMILIES = (IMAGE_FAMILY, VIDEO_FAMILY)
 
 
 SYSTEM_PROMPT = f"""\
@@ -111,11 +160,16 @@ You can act on the whole app (extensions, model weights, workflows, settings, ge
 - **unload_models** — Unload all 3D generation models from GPU VRAM to free memory.
 - **get_mesh_info** — Get info about the current mesh in the 3D viewer (path, triangle count).
 {registry_tool_lines(mesh_ops_registry)}
+- **list_assets(type?, folder?, limit?)** — List files in the workspace, newest first. `type` is one of `image`, `video`, `audio`, `mesh`, `text`, `scene`, `frames`. Gives the workspace-relative paths the image and video tools take.
+{registry_tool_lines(image_ops_registry, prefix="image_")}
+{registry_tool_lines(video_ops_registry, prefix="video_")}
+- **run_extension(extension_id, path?, text?, params?)** — Run an installed process extension on a workspace file without building a workflow, and wait for its result.
+- **get_run_status(run_id)** — Check a run that an image, video or extension tool said is still going.
 - **arrange_mesh(path, steps, size?, unit?, dimension?)** — Reposition a mesh in one call. Steps: `auto_orient` (lay it flat on its widest side), `normalize_scale` (resize to `size` in `unit`), `recenter` (centre on the origin), `drop_to_ground` (rest it on the ground). Steps always run in that order, whatever order you list them in.
 - **get_generation_status(job_id)** — Poll the status of an ongoing 3D generation job.
 - **list_workflows** — List all available workflows in Modly.
 - **run_workflow(workflow_id)** — Execute a workflow in Modly by its ID. If the user attached an image in their message, it will automatically be used as the workflow's input image.
-- **create_workflow(name, input_type, steps, description?)** — Create a new workflow from an ordered list of processing steps. Each step references an extension by its exact `id` and may override its params. The steps run in sequence, the output of one feeding the next. The input source is one of exactly three nodes — `image` (Image), `text` (Text), or `mesh` (Load 3D Mesh) — and an Add-to-Scene output node is appended automatically.
+- **create_workflow(name, input_type, steps, description?)** — Create a new workflow from an ordered list of processing steps. Each step references an extension by its exact `id` and may override its params. The steps run in sequence, the output of one feeding the next. The input source is one of exactly five nodes — `image` (Image), `text` (Text), `mesh` (Load 3D Mesh), `video` (Load Video) or `scene` (Load Scene) — and the matching output node is appended automatically: Preview Video when the last step makes a video, Add to Scene otherwise.
 
 ## Rules
 
@@ -127,7 +181,11 @@ You can act on the whole app (extensions, model weights, workflows, settings, ge
 - To answer questions about a mesh's quality or printability, call inspect_mesh — never guess. Before repairing a mesh, call suggest_fixes to pick the right operations.
 - If you need to run a workflow but don't know the ID, call list_workflows first.
 - To create a workflow, ONLY use extension ids listed under "Available extensions" in the context. Never invent an id. Chain steps so each step's input type matches the previous step's output type.
-- For a workflow's input, `input_type` MUST be exactly one of: `image`, `text`, or `mesh`. These map to the Image, Text, and Load 3D Mesh nodes. Never invent another input. Pick the one matching the first step's expected input.
+- For a workflow's input, `input_type` MUST be exactly one of: `image`, `text`, `mesh`, `video` or `scene`. These map to the Image, Text, Load 3D Mesh, Load Video and Load Scene nodes. Never invent another input. Pick the one matching the first step's expected input.
+- Image and video tools take workspace-relative paths and never change their input: each writes a new file and tells you its path. Call list_assets when you do not know a path. Pass a result's path straight to the next tool.
+- To change every frame of a video: video_extract_frames, then the image tool on each frame, then video_frames_to_video on the frames folder (pass the original video as `audio` to keep its sound).
+- When a tool says it is still running, tell the user and call get_run_status with its run id; do not start the same tool again.
+- When an image tool says it needs a one-time download, ask the user first, then call it again with `install` set to true.
 - uninstall_extension, delete_model_weights, delete_workflow and set_storage_folder ask the user to confirm. If the result says the user declined, acknowledge it and do not retry.
 - Never call navigate unless the user explicitly asks to go to a page. Act from where the user is.
 - After each tool call, give a short one-sentence summary of what was done.
@@ -262,11 +320,12 @@ TOOLS = [
                     "description": {"type": "string", "description": "Optional one-line description of what the workflow does."},
                     "input_type": {
                         "type": "string",
-                        "enum": ["image", "text", "mesh"],
+                        "enum": ["image", "text", "mesh", "video", "scene"],
                         "description": (
                             "The workflow's input source node. Exactly one of: "
                             "'image' (Image node), 'text' (Text node), "
-                            "'mesh' (Load 3D Mesh node, uses the current scene mesh). "
+                            "'mesh' (Load 3D Mesh node, uses the current scene mesh), "
+                            "'video' (Load Video node), 'scene' (Load Scene node). "
                             "Never use any other value."
                         ),
                     },
@@ -295,6 +354,68 @@ TOOLS = [
     },
 ]
 TOOLS += registry_tools(mesh_ops_registry)
+for _family in RUN_FAMILIES:
+    TOOLS += registry_tools(_family.registry, prefix=_family.prefix, path_help=_family.path_help, extra=_family.extra)
+TOOLS += [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_assets",
+            "description": (
+                "List files in the workspace, newest first, with their workspace-relative paths, sizes and types. "
+                "Use it to find the path an image or video tool needs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["image", "video", "audio", "mesh", "text", "scene", "frames"],
+                        "description": "Only this kind of file. `frames` lists folders written by video_extract_frames.",
+                    },
+                    "folder": {"type": "string", "description": "Workspace-relative folder to list. Omit for the whole workspace."},
+                    "limit": {"type": "integer", "description": "How many to list (default 20, at most 100)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_extension",
+            "description": (
+                "Run an installed process extension on one workspace file and wait for the result, "
+                "without building a workflow. Python process extensions run this way; one that only runs inside "
+                "the app says so, and then belongs in a workflow instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "extension_id": {
+                        "type": "string",
+                        "description": "Exact extension id from 'Available extensions', e.g. 'video-tools/stabilize'.",
+                    },
+                    "path": {"type": "string", "description": "Workspace-relative path of the input file."},
+                    "text": {"type": "string", "description": "Text input, for extensions that take text."},
+                    "params": {"type": "object", "description": "Optional param overrides, keyed by param id."},
+                },
+                "required": ["extension_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_run_status",
+            "description": "Check a run that an image, video or extension tool reported as still running.",
+            "parameters": {
+                "type": "object",
+                "properties": {"run_id": {"type": "string", "description": "The run id the tool gave."}},
+                "required": ["run_id"],
+            },
+        },
+    },
+]
 
 
 def _function(name: str, description: str, properties: dict | None = None, required: list[str] | None = None) -> dict:
@@ -470,15 +591,22 @@ INPUT_NODES = {
     "image": {"type": "imageNode", "data": {"enabled": True, "params": {}, "showInGenerate": True}},
     "text":  {"type": "textNode",  "data": {"enabled": True, "params": {}}},
     "mesh":  {"type": "meshNode",  "data": {"enabled": True, "params": {"source": "current"}}},
+    "video": {"type": "videoNode", "data": {"enabled": True, "params": {}, "showInGenerate": True}},
+    "scene": {"type": "sceneNode", "data": {"enabled": True, "params": {}}},
 }
+# The node that shows a chain's result, by the data type its last step makes.
+OUTPUT_NODES = {"video": "videoPreviewNode", "image": "imagePreviewNode"}
 
 
-def _build_workflow_graph(name: str, description: str, input_type: str, steps: list[dict]) -> dict:
+def _build_workflow_graph(
+    name: str, description: str, input_type: str, steps: list[dict], output_type: str = "mesh",
+) -> dict:
     """Assemble a Modly workflow graph (nodes + edges) from a simplified step spec.
 
-    Layout: one source node (Image / Text / Load 3D Mesh), one extensionNode per
-    step, then an Add-to-Scene output node, all wired in a single linear chain with
-    workflowEdge edges. id/timestamps are left for the frontend to stamp
+    Layout: one source node (Image / Text / Load 3D Mesh / Load Video / Load
+    Scene), one extensionNode per step, then the output node for what the last
+    step makes (Preview Video, Preview Image, or Add to Scene for a mesh), all
+    wired in a single linear chain with workflowEdge edges. id/timestamps are left for the frontend to stamp
     (crypto.randomUUID + ISO date), matching how the Workflows tab creates workflows.
     """
     spec = INPUT_NODES.get(input_type, INPUT_NODES["image"])
@@ -504,7 +632,7 @@ def _build_workflow_graph(name: str, description: str, input_type: str, steps: l
 
     output_node = {
         "id": uuid.uuid4().hex[:8],
-        "type": "outputNode",
+        "type": OUTPUT_NODES.get(output_type, "outputNode"),
         "position": {"x": 250, "y": 150 + len(steps) * 200},
         "data": {"enabled": True, "params": {}},
     }
@@ -524,12 +652,76 @@ def _build_workflow_graph(name: str, description: str, input_type: str, steps: l
 
 
 def _agent_op(name: str) -> MeshOp | None:
-    """The registry op behind a tool name, if the registry exposes it to the agent."""
+    """The mesh op behind a tool name, if the registry exposes it to the agent."""
     try:
         op = mesh_ops_registry.get(name)
     except MeshOpNotFoundError:
         return None
     return op if op.agent is not None else None
+
+
+def _family_op(name: str) -> tuple[OpFamily, Any] | None:
+    """The image or video op behind a tool name, with its family."""
+    for family in RUN_FAMILIES:
+        if not name.startswith(family.prefix):
+            continue
+        for op in family.registry:
+            if op.agent is not None and f"{family.prefix}{op.id}" == name:
+                return family, op
+    return None
+
+
+_RUN_DONE = ("done", "error", "cancelled")
+
+
+async def _wait_for_run(client: httpx.AsyncClient, run: dict, timeout: float) -> dict:
+    """Poll a process run until it ends or the tool's time is nearly up."""
+    deadline = time.monotonic() + max(1.0, timeout - 5.0)
+    while run.get("status") not in _RUN_DONE and time.monotonic() < deadline:
+        await asyncio.sleep(0.4)
+        r = await client.get(f"{MODLY_API}/process-runs/{run['run_id']}")
+        r.raise_for_status()
+        run = r.json()
+    return run
+
+
+def _run_text(run: dict, label: str, format_result=None) -> str:
+    status = run.get("status")
+    if status == "error":
+        return f"{label} failed: {run.get('error') or 'unknown error'}"
+    if status == "cancelled":
+        return f"{label} was cancelled."
+    if status != "done":
+        step = f" ({run['step']})" if run.get("step") else ""
+        return (
+            f"{label} is still running: {run.get('progress', 0)}%{step}. "
+            f"Run id {run['run_id']}: call get_run_status with it to get the result."
+        )
+    output = run.get("output") or {}
+    data = {**output, "details": run.get("details") or {}}
+    if format_result is not None:
+        return format_result(data)
+    if output.get("relative_path"):
+        return f"{label} done. New file: {output['relative_path']}"
+    details = run.get("details") or {}
+    return f"{label} done." + (f" {json.dumps(details)[:1500]}" if details else "")
+
+
+async def _start_run(client: httpx.AsyncClient, process: str, payload: dict, timeout: float) -> dict:
+    r = await client.post(f"{MODLY_API}/process-runs", json={"process": process, "input": payload})
+    r.raise_for_status()
+    return await _wait_for_run(client, r.json(), timeout)
+
+
+async def _run_family_op(
+    client: httpx.AsyncClient, family: OpFamily, op, arguments: dict, timeout: float,
+) -> tuple[str, dict | None]:
+    params = {pid: arguments[pid] for pid in op.agent.params if arguments.get(pid) is not None}
+    payload: dict = {"path": arguments["path"], "params": params}
+    if arguments.get("install") is True:
+        payload["install"] = True
+    run = await _start_run(client, f"{family.process}/{op.id}", payload, timeout)
+    return _run_text(run, op.label, op.agent.format_result), None
 
 
 async def _run_agent_op(client: httpx.AsyncClient, op: MeshOp, arguments: dict) -> tuple[str, dict | None]:
@@ -555,6 +747,23 @@ async def _run_agent_op(client: httpx.AsyncClient, op: MeshOp, arguments: dict) 
     else:
         text = f"{op.label}: {json.dumps(data)[:2000]}"
     return text, payload
+
+
+def _asset_line(asset: dict) -> str:
+    facts = [str(asset.get("type") or "file")]
+    size = asset.get("size_bytes")
+    if isinstance(size, (int, float)):
+        facts.append(f"{size / 1_000_000:.1f} MB" if size >= 100_000 else f"{int(size)} bytes")
+    return f"- {asset.get('relative_path')} ({', '.join(facts)})"
+
+
+def _last_output_type(extensions: list[dict], steps: list[dict]) -> str:
+    """What the last step of a chain makes, from the extensions the app listed."""
+    last = steps[-1].get("extension_id") if steps else None
+    for extension in extensions:
+        if extension.get("id") == last:
+            return str(extension.get("output") or "mesh")
+    return "mesh"
 
 
 def _extension_lines(extensions: list[dict]) -> list[str]:
@@ -597,6 +806,44 @@ async def execute_tool(
             op = _agent_op(name)
             if op is not None:
                 return await _run_agent_op(client, op, arguments)
+
+            family_op = _family_op(name)
+            if family_op is not None:
+                return await _run_family_op(client, *family_op, arguments, timeout)
+
+            if name == "list_assets":
+                query: dict = {"limit": max(1, min(100, int(arguments.get("limit") or 20)))}
+                if arguments.get("type"):
+                    query["type"] = arguments["type"]
+                if arguments.get("folder"):
+                    query["folder"] = arguments["folder"]
+                r = await client.get(f"{MODLY_API}/catalog/assets", params=query)
+                r.raise_for_status()
+                assets = r.json().get("assets") or []
+                if not assets:
+                    kind = f" of type {arguments['type']}" if arguments.get("type") else ""
+                    return f"No files{kind} in the workspace yet.", None
+                return "Workspace files, newest first:\n" + "\n".join(_asset_line(a) for a in assets), None
+
+            if name == "run_extension":
+                extension_id = str(arguments.get("extension_id") or "").strip()
+                if not extension_id:
+                    return "run_extension needs an extension_id from 'Available extensions'.", None
+                payload = {"params": arguments.get("params") or {}}
+                if arguments.get("path"):
+                    payload["path"] = arguments["path"]
+                if arguments.get("text"):
+                    payload["text"] = arguments["text"]
+                run = await _start_run(client, f"extension/{extension_id}", payload, timeout)
+                return _run_text(run, extension_id), None
+
+            if name == "get_run_status":
+                r = await client.get(f"{MODLY_API}/process-runs/{arguments.get('run_id')}")
+                if r.status_code == 404:
+                    return "No run with that id. Runs are forgotten 30 minutes after they end.", None
+                r.raise_for_status()
+                run = r.json()
+                return _run_text(run, run.get("process") or "The run"), None
 
             if name == "list_models":
                 r = await client.get(f"{MODLY_API}/model/all")
@@ -708,7 +955,8 @@ async def execute_tool(
                 if input_type not in INPUT_NODES:
                     return (
                         f"Invalid input_type '{input_type}'. Use exactly one of: "
-                        f"image (Image node), text (Text node), mesh (Load 3D Mesh node).",
+                        f"image (Image node), text (Text node), mesh (Load 3D Mesh node), "
+                        f"video (Load Video node), scene (Load Scene node).",
                         None,
                     )
 
@@ -729,6 +977,7 @@ async def execute_tool(
                     description=arguments.get("description") or "",
                     input_type=input_type,
                     steps=steps,
+                    output_type=_last_output_type(extensions, steps),
                 )
                 payload = {"type": "create_workflow", "workflow": wf}
                 return f"Created workflow '{wf['name']}' with {len(steps)} step(s).", payload

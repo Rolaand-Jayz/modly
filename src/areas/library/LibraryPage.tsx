@@ -8,9 +8,11 @@ import {
   ASSET_LIBRARY_SORT_OPTIONS,
   describeAssetLibraryOpenability,
   isAssetLibraryEntryOpenable,
+  isAssetLibraryEntryPlayable,
   openAssetLibraryEntry,
   type AssetLibrarySortMode,
 } from '@areas/generate/assetLibraryUi'
+import { describeVideo, workspaceVideoUrl } from '@areas/workflows/videoUrl'
 import LibraryGrid, { CapabilityIcon } from './LibraryGrid'
 import {
   DEFAULT_LIBRARY_QUERY,
@@ -80,6 +82,7 @@ export default function LibraryPage(): JSX.Element {
   const pushMeshUrl = useAppStore((s) => s.pushMeshUrl)
   const navigate = useNavStore((s) => s.navigate)
   const showToast = useAppStore((s) => s.showToast)
+  const apiUrl = useAppStore((s) => s.apiUrl)
   // Another page (Queue: "Show in Library") opened the Library on one asset.
   const pathToSelect = useNavStore((s) => s.params?.selected ?? null)
   const clearParams = useNavStore((s) => s.clearParams)
@@ -92,6 +95,7 @@ export default function LibraryPage(): JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [openingId, setOpeningId] = useState<string | null>(null)
   const [openError, setOpenError] = useState<string | null>(null)
+  const [playing, setPlaying] = useState<ProjectedAssetLibraryEntry | null>(null)
   const [pendingSelect, setPendingSelect] = useState<string | null>(null)
   const [reveal, setReveal] = useState<{ id: string, key: number } | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -165,6 +169,11 @@ export default function LibraryPage(): JSX.Element {
     try { localStorage.setItem(VIEW_STORAGE_KEY, next) } catch { /* private mode / quota */ }
   }
 
+  // Videos stream from the API's /workspace/ route (byte ranges), never over IPC.
+  const videoUrlFor = useCallback((entry: ProjectedAssetLibraryEntry) => (
+    isAssetLibraryEntryPlayable(entry) ? workspaceVideoUrl(`/workspace/${entry.workspacePath}`, '', apiUrl) : undefined
+  ), [apiUrl])
+
   function selectEntry(entryId: string) {
     setSelectedId(entryId)
     setOpenError(null)
@@ -174,6 +183,11 @@ export default function LibraryPage(): JSX.Element {
     if (openingId) return
     setSelectedId(entry.id)
     setOpenError(null)
+    if (isAssetLibraryEntryPlayable(entry)) {
+      if (videoUrlFor(entry)) setPlaying(entry)
+      else setOpenError('The video cannot play until the Modly backend is running.')
+      return
+    }
     if (!isAssetLibraryEntryOpenable(entry)) {
       setOpenError(describeAssetLibraryOpenability(entry))
       return
@@ -310,7 +324,7 @@ export default function LibraryPage(): JSX.Element {
       ) : total === 0 ? (
         <EmptyState
           title="No assets yet"
-          detail="Meshes you generate, import or export land here, ready to reopen in Generate."
+          detail="Meshes and videos you generate, import or export land here."
           action={<button type="button" onClick={() => navigate('generate')} className="mt-2 text-xs font-medium text-accent-light hover:text-violet-300">Go to Generate</button>}
         />
       ) : visible.length === 0 ? (
@@ -328,6 +342,7 @@ export default function LibraryPage(): JSX.Element {
             openingId={openingId}
             onSelect={selectEntry}
             onOpen={(entry) => { void openEntry(entry) }}
+            videoUrlFor={videoUrlFor}
             revealId={reveal?.id ?? null}
             revealKey={reveal?.key ?? 0}
           />
@@ -350,16 +365,63 @@ export default function LibraryPage(): JSX.Element {
             <button
               type="button"
               onClick={() => { void openEntry(selected) }}
-              disabled={!isAssetLibraryEntryOpenable(selected) || openingId !== null}
+              disabled={!(isAssetLibraryEntryOpenable(selected) || isAssetLibraryEntryPlayable(selected)) || openingId !== null}
               className="shrink-0 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-violet-500 disabled:bg-zinc-800 disabled:text-zinc-500"
             >
-              {openingId === selected.id ? 'Opening…' : 'Open in Generate'}
+              {isAssetLibraryEntryPlayable(selected) ? 'Play' : openingId === selected.id ? 'Opening…' : 'Open in Generate'}
             </button>
           </>
         ) : (
           <p className="text-[11px] text-zinc-500">
-            {listError ? <span className="text-amber-300">{listError}</span> : 'Double-click an asset to open it in Generate. Arrow keys move, Enter opens.'}
+            {listError ? <span className="text-amber-300">{listError}</span> : 'Double-click a mesh to open it in Generate, or a video to play it. Arrow keys move, Enter opens.'}
           </p>
+        )}
+      </div>
+
+      {playing && videoUrlFor(playing) && (
+        <VideoPlayerOverlay entry={playing} url={videoUrlFor(playing)!} onClose={() => setPlaying(null)} />
+      )}
+    </div>
+  )
+}
+
+function VideoPlayerOverlay({ entry, url, onClose }: { entry: ProjectedAssetLibraryEntry, url: string, onClose: () => void }): JSX.Element {
+  const [detail, setDetail] = useState('')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [onClose])
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Playing ${entry.displayName}`}
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/85 p-10"
+    >
+      <div onClick={(event) => event.stopPropagation()} className="flex max-h-full w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+        <div className="flex h-11 shrink-0 items-center gap-3 border-b border-zinc-800 px-4">
+          <p className="min-w-0 flex-1 truncate text-xs text-zinc-200">
+            {entry.displayName}
+            {detail && <span className="ml-2 text-zinc-500">{detail}</span>}
+          </p>
+          <button type="button" onClick={onClose} className="rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">Close</button>
+        </div>
+        {failed ? (
+          <p role="alert" className="px-6 py-10 text-center text-xs text-amber-300">This video could not be played. Its codec may not be supported here; a WebM or H.264 MP4 copy will play.</p>
+        ) : (
+          <video
+            src={url}
+            controls
+            autoPlay
+            onLoadedMetadata={(event) => setDetail(describeVideo(event.currentTarget.videoWidth, event.currentTarget.videoHeight, event.currentTarget.duration))}
+            onError={() => setFailed(true)}
+            className="min-h-0 w-full flex-1 bg-black object-contain"
+          />
         )}
       </div>
     </div>

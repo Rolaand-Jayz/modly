@@ -8,6 +8,7 @@ import {
   filterAssetLibraryScopeGroups,
   getDefaultAssetLibraryCollapsedSectionKeys,
   isAssetLibraryEntryOpenable,
+  isAssetLibraryEntryPlayable,
   openAssetLibraryEntry,
   resolveOpenPanelAfterLibrarySelection,
   toggleAssetLibrarySectionKey,
@@ -157,4 +158,24 @@ test('openAssetLibraryEntry refuses unopenable entries without calling the servi
   assert.equal(calls, 0)
   assert.deepEqual(await openAssetLibraryEntry(failing, entry()), { success: false, message: 'Gone.' })
   assert.equal(calls, 1)
+})
+test('videos are playable in the Library but never open in Generate', () => {
+  const video = entry({
+    id: 'library:Videos/clip.mp4', workspacePath: 'Videos/clip.mp4', displayName: 'clip.mp4',
+    sourceScope: 'videos', capability: 'video', previewKind: 'video', openable: false,
+    nonOpenableReason: 'Videos play in the Library and run in workflows; Generate opens meshes.',
+  })
+  assert.equal(isAssetLibraryEntryPlayable(video), true)
+  assert.equal(isAssetLibraryEntryOpenable(video), false)
+  assert.equal(describeAssetLibraryOpenability(video), 'Ready to play. Use it in a workflow with a Load Video node.')
+
+  assert.equal(isAssetLibraryEntryPlayable(entry()), false)
+  assert.equal(isAssetLibraryEntryPlayable(entry({ capability: 'video', state: 'unsafe' })), false)
+  assert.equal(isAssetLibraryEntryPlayable(null), false)
+
+  const groups = filterAssetLibraryScopeGroups([video, entry()], '', 'type')
+  assert.deepEqual(groups.map((scope) => [scope.sourceScope, scope.entryGroups.map((group) => group.capabilityLabel)]), [
+    ['workflows', ['Mesh']],
+    ['videos', ['Videos']],
+  ])
 })

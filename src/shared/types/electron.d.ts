@@ -18,11 +18,11 @@ import type { Conversation, ConversationSummary } from '../utils/agentConversati
 export interface ExtensionNode {
   id:               string
   name:             string
-  input:            'image' | 'text' | 'mesh' | 'audio' | 'scene'
-  inputs?:          ('image' | 'text' | 'mesh' | 'audio' | 'scene')[]   // multi-input nodes; overrides input when set
+  input:            'image' | 'text' | 'mesh' | 'audio' | 'scene' | 'video'
+  inputs?:          ('image' | 'text' | 'mesh' | 'audio' | 'scene' | 'video')[]   // multi-input nodes; overrides input when set
   inputLabels?:     string[]   // display labels per input slot (e.g. positive/negative)
   inputsRequired?:  boolean[]  // per input slot; absent means every slot is required
-  output:           'image' | 'text' | 'mesh' | 'audio' | 'scene'
+  output:           'image' | 'text' | 'mesh' | 'audio' | 'scene' | 'video'
   paramsSchema:     ParamSchema[]
   paramDefaults?:   Record<string, number | string>
   hfRepo?:          string
@@ -64,7 +64,7 @@ export interface ModelExtension {
   manifestError?: 'missing' | 'invalid' | 'incomplete'
 }
 
-export type PickerIntent = 'folder' | 'image' | 'mesh' | 'text'
+export type PickerIntent = 'folder' | 'image' | 'mesh' | 'text' | 'video'
 
 export interface ParamSchema {
   id:       string
@@ -209,6 +209,11 @@ declare global {
         getPathForFile:  (file: File) => string
         selectImage:     () => Promise<string | null>
         selectMeshFile:  () => Promise<string | null>
+        /**
+         * Picks a video. A file outside the workspace is copied into the
+         * workspace Inputs folder first; the path returned is always in the workspace.
+         */
+        selectVideoFile: () => Promise<string | null>
         saveModel:       (defaultName: string) => Promise<string | null>
         /**
          * Reads a file the user picked, dropped or allowed, or one in the

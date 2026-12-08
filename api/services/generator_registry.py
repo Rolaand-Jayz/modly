@@ -526,18 +526,22 @@ def _discover_extensions(
                             "weights when weight_groups are declared"
                         )
             for node in nodes:
+                # A typed artifact (scene, video) travels as a workspace path,
+                # not as uploaded image bytes, so it cannot share a node with
+                # other inputs: it must be the node's single `input`.
                 declared_inputs = node.get("inputs")
-                uses_scene_input = (
-                    node.get("input", "image") == "scene"
-                    or (isinstance(declared_inputs, list) and "scene" in declared_inputs)
-                )
-                if uses_scene_input and (
-                    "inputs" in node or node.get("input", "image") != "scene"
-                ):
-                    raise ValueError(
-                        f'model node "{node.get("id", "unknown")}" must declare scene '
-                        'as its single input field'
+                for artifact_kind in ("scene", "video"):
+                    uses_artifact_input = (
+                        node.get("input", "image") == artifact_kind
+                        or (isinstance(declared_inputs, list) and artifact_kind in declared_inputs)
                     )
+                    if uses_artifact_input and (
+                        "inputs" in node or node.get("input", "image") != artifact_kind
+                    ):
+                        raise ValueError(
+                            f'model node "{node.get("id", "unknown")}" must declare {artifact_kind} '
+                            'as its single input field'
+                        )
 
             # Markers left while setup or runtime registration is unfinished:
             # the folder is not ready to be loaded. The readable manifest lets

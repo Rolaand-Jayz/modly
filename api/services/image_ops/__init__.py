@@ -3,6 +3,7 @@
 from .builtin import BUILTIN_IMAGE_OPS
 from .registry import ImageOpsRegistry
 from .types import (
+    AgentTool,
     ImageOp,
     ImageOpContext,
     ImageOpExecutionError,
@@ -17,6 +18,7 @@ from .types import (
 image_ops_registry = ImageOpsRegistry(BUILTIN_IMAGE_OPS)
 
 __all__ = [
+    "AgentTool",
     "ImageOp",
     "ImageOpContext",
     "ImageOpExecutionError",

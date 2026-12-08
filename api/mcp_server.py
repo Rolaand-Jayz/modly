@@ -17,14 +17,25 @@ Configuration in Claude Desktop (~/.config/claude/claude_desktop_config.json):
 
 Requires Modly to be running. Its API is found through MODLY_API_URL, else the
 port the app writes to <userData>/api-port, else http://127.0.0.1:8765.
+
+Besides the hand-written tools below, every video, image and mesh operation
+Modly has is offered as its own tool (modly_video_trim, modly_image_crop, ...),
+built from the running app's catalog: a new operation shows up here with no
+change to this file. modly_catalog lists everything, modly_list_assets finds
+files, and modly_run starts any operation, process extension or model by its
+process id. Results are JSON with the output's workspace-relative and absolute
+paths, ready to pass to the next tool.
 """
 
 import asyncio
 import json
 import mimetypes
 import os
+import re
 import sys
+import time
 from pathlib import Path
+from typing import Any, Optional
 
 import httpx
 from mcp.server import Server
@@ -51,11 +62,233 @@ def resolve_api_url() -> str:
     except (OSError, ValueError):
         return "http://127.0.0.1:8765"
 
-server = Server("modly")
+# ------------------------------------------------------------------ #
+# Tools built from the app's catalog
+# ------------------------------------------------------------------ #
+
+OP_FAMILIES = ("video", "image", "mesh")
+# Mesh ops the hand-written tools below already cover.
+HAND_WRITTEN_MESH_OPS = frozenset({
+    "inspect_mesh", "suggest_fixes", "repair_mesh", "decimate", "smooth",
+    "recenter", "drop_to_ground", "auto_orient", "normalize_scale",
+})
+_OP_TOOL = re.compile(rf"^modly_({'|'.join(OP_FAMILIES)})_([a-z0-9_]+)$")
+_RUN_DONE = ("done", "error", "cancelled")
+# One call never holds longer than this: several agent hosts end a tool call
+# at 60 s, and a call cut off there loses its answer. The run itself keeps
+# going in Modly; modly_run_status picks it up.
+MAX_WAIT_SECONDS = 45.0
+DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
+_JSON_TYPES = {"int": "integer", "float": "number", "boolean": "boolean", "string": "string"}
+
+_WAIT_PROPERTY = {
+    "type": "number",
+    "description": (
+        f"Seconds to wait for the result before answering (default and most: {MAX_WAIT_SECONDS:g}). "
+        "A run that takes longer answers with status running and its run_id: pass that to modly_run_status."
+    ),
+}
+_REQUEST_KEY_PROPERTY = {
+    "type": "string",
+    "description": (
+        "An id you choose for this request. If the call is cut off before you get the answer, send it "
+        "again with the same request_key: you get the run already started (reused: true), not a second one."
+    ),
+}
+_RESERVED_ARGS = ("path", "wait_seconds", "install", "request_key")
+_PATH_HELP = {
+    "video": "The input, as a workspace-relative path: a video file (see modly_list_assets with type video).",
+    "frames": "The frames folder, as a workspace-relative path (see modly_list_assets with type frames).",
+    "image": "The image, as a workspace-relative path (see modly_list_assets with type image).",
+    "mesh": "The mesh, as a workspace-relative path (see modly_list_assets with type mesh).",
+}
 
 
-@server.list_tools()
+def param_property(schema: dict) -> dict:
+    """One params_schema entry as a JSON-schema property."""
+    kind = schema.get("type")
+    if kind == "string_list":
+        prop: dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+    elif kind == "select":
+        values = [option.get("value") for option in schema.get("options") or []]
+        numeric = bool(values) and all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+        prop = {"type": "integer" if numeric else "string", "enum": values}
+    else:
+        prop = {"type": _JSON_TYPES.get(kind, "string")}
+    notes = [str(schema.get("tooltip") or schema.get("label") or schema.get("id") or "").strip()]
+    if "min" in schema and "max" in schema:
+        notes.append(f"Range {schema['min']} to {schema['max']}.")
+    if schema.get("default") not in (None, ""):
+        notes.append(f"Default {schema['default']}.")
+    prop["description"] = " ".join(note for note in notes if note)
+    return prop
+
+
+def op_tool_name(op: dict) -> str:
+    return f"modly_{op['family']}_{op['id']}"
+
+
+def op_tool(op: dict) -> Tool:
+    """The tool for one catalog operation: its path, every param, and how long to wait."""
+    properties: dict[str, Any] = {
+        "path": {"type": "string", "description": _PATH_HELP.get(op.get("input") or op["family"], _PATH_HELP[op["family"]])},
+    }
+    for schema in op.get("params_schema") or []:
+        if schema.get("id") and schema["id"] not in _RESERVED_ARGS:
+            properties[schema["id"]] = param_property(schema)
+    if op.get("requirements"):
+        properties["install"] = {
+            "type": "boolean",
+            "description": "Allow the one-time download this operation needs. Set it only after the user agreed.",
+        }
+    properties["wait_seconds"] = _WAIT_PROPERTY
+    properties["request_key"] = _REQUEST_KEY_PROPERTY
+    made = op.get("output")
+    description = (op.get("description") or op.get("label") or op["id"]).strip()
+    if made and made != "none":
+        description += f" Writes a new {made} in the workspace and leaves the input untouched." if op["family"] != "mesh" else ""
+    return Tool(
+        name=op_tool_name(op),
+        description=f"{description} (Modly {op['family']} operation {op['process']}.)",
+        inputSchema={"type": "object", "properties": properties, "required": ["path"]},
+    )
+
+
+def catalog_tools(catalog: dict) -> list[Tool]:
+    """One tool per catalog operation that no hand-written tool already covers."""
+    tools = []
+    for op in catalog.get("ops") or []:
+        if op.get("family") not in OP_FAMILIES or not op.get("id") or not op.get("process"):
+            continue
+        if op["family"] == "mesh" and op["id"] in HAND_WRITTEN_MESH_OPS:
+            continue
+        tools.append(op_tool(op))
+    return tools
+
+
+async def _fetch_catalog() -> Optional[dict]:
+    """The running app's catalog, or None when Modly is not reachable."""
+    try:
+        async with httpx.AsyncClient(base_url=resolve_api_url(), timeout=5.0) as client:
+            r = await client.get("/catalog")
+            r.raise_for_status()
+            return r.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+GENERAL_TOOLS = [
+    Tool(
+        name="modly_catalog",
+        description=(
+            "Everything Modly can do, as JSON: data types, every operation and extension with its process id, "
+            "input and output types and params, and which video encoder is in use. Call it first when unsure "
+            "what to run. `section` narrows the answer."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "section": {
+                    "type": "string",
+                    "enum": ["all", "ops", "extensions", "data_types", "ffmpeg", "how_to", "input_conventions"],
+                    "description": "Which part to return (default all).",
+                },
+                "family": {
+                    "type": "string", "enum": list(OP_FAMILIES),
+                    "description": "With section ops: only this family.",
+                },
+            },
+        },
+    ),
+    Tool(
+        name="modly_list_assets",
+        description=(
+            "List files in Modly's workspace, newest first, as JSON: relative_path, absolute path, type, size, "
+            "modified time. The relative_path is what every other tool takes as `path`."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["image", "video", "audio", "mesh", "text", "scene", "frames"],
+                    "description": "Only this kind. `frames` lists folders of numbered images.",
+                },
+                "folder": {"type": "string", "description": "Workspace-relative folder to list. Omit for all of it."},
+                "since": {"type": "number", "description": "Only files modified after this Unix time (see `now` in a previous answer)."},
+                "limit": {"type": "integer", "description": "How many to return (default 50, at most 1000)."},
+            },
+        },
+    ),
+    Tool(
+        name="modly_import_file",
+        description=(
+            "Copy a file from anywhere on disk into Modly's workspace so the other tools can use it. "
+            "Returns its workspace-relative path. Never overwrites: a name that is taken gets a suffix."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path of the file on disk."},
+                "folder": {"type": "string", "description": "Workspace folder to copy into (default Inputs)."},
+            },
+            "required": ["path"],
+        },
+    ),
+    Tool(
+        name="modly_run",
+        description=(
+            "Start anything Modly can run on a workspace file, by process id from modly_catalog: "
+            "'video/<op>', 'image/<op>', 'mesh/<op>', 'extension/<id>/<node>' or 'model/<model id>'. "
+            "Waits for the result and returns JSON: status, progress, output (relative_path, path, type), "
+            "details and what can be run next."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "process": {"type": "string", "description": "Process id, e.g. 'extension/video-tools/stabilize'."},
+                "path": {"type": "string", "description": "Workspace-relative path of the input file."},
+                "text": {"type": "string", "description": "Text input (a prompt), for processes that take text."},
+                "params": {"type": "object", "description": "Params keyed by id, as listed in the catalog. Omitted ones keep their default."},
+                "install": {"type": "boolean", "description": "Allow a one-time download the run said it needs. Set it only after the user agreed."},
+                "wait_seconds": _WAIT_PROPERTY,
+                "request_key": _REQUEST_KEY_PROPERTY,
+            },
+            "required": ["process"],
+        },
+    ),
+    Tool(
+        name="modly_run_status",
+        description="Progress and result of a run started by modly_run or an operation tool, as JSON. Can wait for it to end.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "The run_id a previous answer gave."},
+                "wait_seconds": {"type": "number", "description": f"Seconds to wait for the run to end (default 0: answer now; most {MAX_WAIT_SECONDS:g}). Call again while it is still running."},
+            },
+            "required": ["run_id"],
+        },
+    ),
+    Tool(
+        name="modly_cancel_run",
+        description="Stop a run that is pending or running. Nothing half-written is left in the workspace.",
+        inputSchema={
+            "type": "object",
+            "properties": {"run_id": {"type": "string", "description": "The run_id to stop."}},
+            "required": ["run_id"],
+        },
+    ),
+]
+
+
 async def list_tools() -> list[Tool]:
+    catalog = await _fetch_catalog()
+    # Without the app there is no catalog: the general tools still describe how
+    # to reach everything once it is running.
+    return [*HAND_WRITTEN_TOOLS, *GENERAL_TOOLS, *(catalog_tools(catalog) if catalog else [])]
+
+
+def _hand_written_tools() -> list[Tool]:
     return [
         Tool(
             name="modly_list_models",
@@ -250,7 +483,9 @@ async def list_tools() -> list[Tool]:
     ]
 
 
-@server.call_tool()
+HAND_WRITTEN_TOOLS = _hand_written_tools()
+
+
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     api_url = resolve_api_url()  # per call: the app may restart on another port
     async with httpx.AsyncClient(base_url=api_url, timeout=60.0) as client:
@@ -269,7 +504,106 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     return [TextContent(type="text", text=result)]
 
 
+def _json(data: Any) -> str:
+    return json.dumps(data, indent=2)
+
+
+def _wait_seconds(args: dict, default: float) -> float:
+    try:
+        return max(0.0, min(MAX_WAIT_SECONDS, float(args.get("wait_seconds", default))))
+    except (TypeError, ValueError):
+        return default
+
+
+async def _wait_for_run(client: httpx.AsyncClient, run: dict, seconds: float) -> dict:
+    deadline = time.monotonic() + seconds
+    while run.get("status") not in _RUN_DONE and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        r = await client.get(f"/process-runs/{run['run_id']}")
+        r.raise_for_status()
+        run = r.json()
+    if run.get("status") not in _RUN_DONE:
+        run = {**run, "hint": f"Still running. Call modly_run_status with run_id {run['run_id']} (wait_seconds lets it wait)."}
+    return run
+
+
+async def _start_run(client: httpx.AsyncClient, process: str, payload: dict, wait: float,
+                     request_key: Optional[str] = None) -> str:
+    body: dict[str, Any] = {"process": process, "input": payload}
+    if request_key:
+        body["request_key"] = request_key
+    r = await client.post("/process-runs", json=body)
+    r.raise_for_status()
+    return _json(await _wait_for_run(client, r.json(), wait))
+
+
+async def _dispatch_general(client: httpx.AsyncClient, name: str, args: dict) -> Optional[str]:
+    """The catalog, asset and run tools. None when `name` is not one of them."""
+    if name == "modly_catalog":
+        r = await client.get("/catalog")
+        r.raise_for_status()
+        catalog = r.json()
+        section = args.get("section") or "all"
+        if section == "all":
+            return _json(catalog)
+        part = catalog.get(section)
+        if section == "ops" and args.get("family"):
+            part = [op for op in part or [] if op.get("family") == args["family"]]
+        return _json({section: part})
+
+    if name == "modly_list_assets":
+        query = {key: args[key] for key in ("type", "folder", "since") if args.get(key) not in (None, "")}
+        query["limit"] = max(1, min(1000, int(args.get("limit") or 50)))
+        r = await client.get("/catalog/assets", params=query)
+        r.raise_for_status()
+        return _json(r.json())
+
+    if name == "modly_import_file":
+        body = {"path": args["path"]}
+        if args.get("folder"):
+            body["folder"] = args["folder"]
+        r = await client.post("/catalog/import", json=body)
+        r.raise_for_status()
+        return _json(r.json())
+
+    if name == "modly_run":
+        payload: dict[str, Any] = {"params": args.get("params") or {}}
+        for key in ("path", "text"):
+            if args.get(key):
+                payload[key] = args[key]
+        if args.get("install") is True:
+            payload["install"] = True
+        return await _start_run(client, args["process"], payload, _wait_seconds(args, DEFAULT_WAIT_SECONDS),
+                                args.get("request_key"))
+
+    if name == "modly_run_status":
+        r = await client.get(f"/process-runs/{args['run_id']}")
+        r.raise_for_status()
+        return _json(await _wait_for_run(client, r.json(), _wait_seconds(args, 0.0)))
+
+    if name == "modly_cancel_run":
+        r = await client.post(f"/process-runs/{args['run_id']}/cancel")
+        r.raise_for_status()
+        return _json(r.json())
+
+    match = _OP_TOOL.match(name)
+    if match:
+        family, op_id = match.groups()
+        params = {key: value for key, value in args.items() if key not in _RESERVED_ARGS and value is not None}
+        payload = {"path": args["path"], "params": params}
+        if args.get("install") is True:
+            payload["install"] = True
+        return await _start_run(client, f"{family}/{op_id}", payload, _wait_seconds(args, DEFAULT_WAIT_SECONDS),
+                                args.get("request_key"))
+
+    return None
+
+
 async def _dispatch(client: httpx.AsyncClient, name: str, args: dict) -> str:
+    general = await _dispatch_general(client, name, args)
+    if general is not None:
+        return general
+
     if name == "modly_list_models":
         r = await client.get("/model/all")
         r.raise_for_status()
@@ -387,6 +721,32 @@ async def _dispatch(client: httpx.AsyncClient, name: str, args: dict) -> str:
 
     else:
         return f"Unknown tool: {name}"
+
+
+def build_server() -> Server:
+    """The MCP server, on either generation of the MCP Python SDK.
+
+    SDK 1.x registers handlers with decorators; SDK 2.x dropped those and takes
+    the handlers in the constructor.
+    """
+    if hasattr(Server, "list_tools"):
+        built = Server("modly")
+        built.list_tools()(list_tools)
+        built.call_tool()(call_tool)
+        return built
+
+    from mcp import types
+
+    async def on_list_tools(_context, _params) -> "types.ListToolsResult":
+        return types.ListToolsResult(tools=await list_tools())
+
+    async def on_call_tool(_context, params) -> "types.CallToolResult":
+        return types.CallToolResult(content=await call_tool(params.name, params.arguments or {}))
+
+    return Server("modly", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+
+
+server = build_server()
 
 
 async def main():

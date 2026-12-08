@@ -8,6 +8,8 @@ const HANDLE_COLOR: Record<string, string> = {
   image: '#38bdf8',
   mesh:  '#a78bfa',
   text:  '#fbbf24',
+  scene: '#f472b6',
+  video: '#fb923c',
 }
 
 export default function WorkflowEdge({
@@ -33,6 +35,10 @@ export default function WorkflowEdge({
     ? HANDLE_COLOR.text
     : sourceNode?.type === 'meshNode'
     ? HANDLE_COLOR.mesh
+    : sourceNode?.type === 'sceneNode'
+    ? HANDLE_COLOR.scene
+    : sourceNode?.type === 'videoNode' || sourceNode?.type === 'videoPreviewNode'
+    ? HANDLE_COLOR.video
     : (HANDLE_COLOR[allExtensions.find((e) => e.id === sourceNode?.data?.extensionId)?.output ?? ''] ?? '#52525b')
 
   // For multi-input nodes pick the color of the specific connected handle
@@ -49,6 +55,8 @@ export default function WorkflowEdge({
     ? HANDLE_COLOR.mesh
     : targetNode?.type === 'previewNode'
     ? HANDLE_COLOR.image
+    : targetNode?.type === 'videoPreviewNode'
+    ? HANDLE_COLOR.video
     : (HANDLE_COLOR[targetInputType ?? ''] ?? '#52525b')
 
   const [edgePath] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition })

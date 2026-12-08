@@ -56,6 +56,20 @@ class Requirement(Protocol):
 
 
 @dataclass(frozen=True)
+class AgentTool:
+    """Exposes an operation to agents (chat agent, MCP server, CLI) as a tool.
+
+    Same shape as services.mesh_ops.types.AgentTool: `params` maps each param
+    shown to the model to its description; the others keep their default.
+    """
+
+    description: str
+    params: Mapping[str, str] = field(default_factory=dict)
+    required: tuple[str, ...] = ()
+    format_result: Optional[Callable[[Mapping[str, Any]], str]] = None
+
+
+@dataclass(frozen=True)
 class ImageOpContext:
     """Where an operation writes its outputs (read from the registry at call time)."""
 
@@ -84,6 +98,7 @@ class ImageOp:
     params_schema: tuple[Mapping[str, Any], ...]
     fn: ImageOpFn
     requirements: tuple[Requirement, ...] = ()
+    agent: Optional[AgentTool] = None
 
     def missing(self) -> list[str]:
         """Kinds of the requirements not installed yet, in install order."""
@@ -94,6 +109,7 @@ class ImageOp:
             "id": self.id,
             "label": self.label,
             "params_schema": deepcopy(list(self.params_schema)),
+            "description": self.agent.description if self.agent else "",
             "requirements": [
                 {"kind": req.kind, "id": req.id, "label": req.label}
                 for req in self.requirements

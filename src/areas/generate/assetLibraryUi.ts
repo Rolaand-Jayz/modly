@@ -32,11 +32,14 @@ export const ASSET_LIBRARY_CAPABILITY_SECTIONS = [
   { capability: 'landmarks-sidecar', label: 'Landmarks sidecars' },
   { capability: 'generated-world', label: 'Generated worlds' },
   { capability: 'scene-manifest', label: 'Scene manifests' },
+  { capability: 'video', label: 'Videos' },
 ] as const satisfies ReadonlyArray<{ capability: NonNullable<ProjectedAssetLibraryEntry['capability']>, label: string }>
 
 export const ASSET_LIBRARY_SOURCE_SCOPE_SECTIONS = [
   { sourceScope: 'workflows', label: 'Workflows' },
   { sourceScope: 'exports', label: 'Exports' },
+  { sourceScope: 'videos', label: 'Videos' },
+  { sourceScope: 'inputs', label: 'Inputs' },
 ] as const satisfies ReadonlyArray<{ sourceScope: ProjectedAssetLibraryEntry['sourceScope'], label: string }>
 
 const ASSET_LIBRARY_CAPABILITY_ORDER = new Map(
@@ -80,10 +83,16 @@ export function isAssetLibraryEntryOpenable(entry: ProjectedAssetLibraryEntry | 
   return Boolean(entry && resolveAssetLibraryOpenTarget(entry).kind !== 'unavailable')
 }
 
+/** A ready video: it plays in the Library, though Generate cannot open it. */
+export function isAssetLibraryEntryPlayable(entry: ProjectedAssetLibraryEntry | null | undefined): boolean {
+  return Boolean(entry && entry.capability === 'video' && entry.state === 'ready')
+}
+
 export function describeAssetLibraryOpenability(entry: ProjectedAssetLibraryEntry): string {
   if (entry.state === 'unknown-metadata') return 'Missing metadata prevents a safe open in Generate.'
   if (entry.state === 'unsupported') return 'This asset is tracked in the library but is not supported in Generate.'
   if (entry.state === 'unsafe') return 'This asset was rejected because its workspace path is unsafe.'
+  if (isAssetLibraryEntryPlayable(entry)) return 'Ready to play. Use it in a workflow with a Load Video node.'
   const target = resolveAssetLibraryOpenTarget(entry)
   if (target.kind === 'linked-source') return `Ready to open linked source ${entry.source?.displayName ?? target.sourceWorkspacePath} in Generate.`
   if (target.kind === 'self') return 'Ready to open this asset directly in Generate.'

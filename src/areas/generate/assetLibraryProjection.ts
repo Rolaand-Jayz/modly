@@ -21,7 +21,7 @@ export interface AssetLibraryScopeGroup {
 
 function isSafeWorkspacePath(workspacePath: string): boolean {
   const normalized = workspacePath.replace(/\\/g, '/').trim()
-  return /^(Workflows|Exports)\//.test(normalized)
+  return /^(Workflows|Exports|Videos|Inputs)\//.test(normalized)
     && !normalized.split('/').includes('..')
     && !/%2e|%2f|%5c/i.test(normalized)
     && !normalized.startsWith('/')

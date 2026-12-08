@@ -7,11 +7,12 @@ export const ASSET_CAPABILITIES = [
   'landmarks-sidecar',
   'generated-world',
   'scene-manifest',
+  'video',
 ] as const
 
 export const ASSET_ENTRY_STATES = ['ready', 'unknown-metadata', 'unsupported', 'unsafe'] as const
-export const ASSET_LIBRARY_PREVIEW_KINDS = ['3d-model', 'text', 'binary', 'none'] as const
-export const ASSET_LIBRARY_SOURCE_SCOPES = ['workflows', 'exports'] as const
+export const ASSET_LIBRARY_PREVIEW_KINDS = ['3d-model', 'video', 'text', 'binary', 'none'] as const
+export const ASSET_LIBRARY_SOURCE_SCOPES = ['workflows', 'exports', 'videos', 'inputs'] as const
 export const ASSET_LIBRARY_MANIFEST_CAPABILITIES = ['generated-world', 'scene-manifest'] as const
 
 export type AssetCapability = typeof ASSET_CAPABILITIES[number]
@@ -60,6 +61,8 @@ export interface AssetLibraryManifestRef {
 
 export type AssetLibraryPreviewPayload =
   | { kind: '3d-model', viewerKind: 'glb' | 'gltf' }
+  /** Played by streaming `/workspace/<workspacePath>` from the API; the bytes never cross IPC. */
+  | { kind: 'video', byteLength: number }
   | { kind: 'text', content: string, byteLength: number, truncated: boolean }
   | { kind: 'binary', binaryKind: string, byteLength: number, message: string }
   | { kind: 'none' }

@@ -1,12 +1,12 @@
 ---
 name: modly-cli
-description: Use when an agent needs to call a running Modly desktop instance from the terminal to generate/export image-to-3D assets through canonical JSON-first automation commands.
-version: 1.2.0
+description: Use when an agent needs to call a running Modly desktop instance from the terminal to generate/export image-to-3D assets, or to find, edit and convert video, image and mesh files in its workspace, through canonical JSON-first automation commands.
+version: 1.3.0
 author: Modly
 license: MIT
 metadata:
   hermes:
-    tags: [modly, image-to-3d, cli, automation, agents]
+    tags: [modly, image-to-3d, video, cli, automation, agents]
     related_skills: []
 ---
 
@@ -20,6 +20,8 @@ Modly exposes a local API at `http://127.0.0.1:8765` while the official desktop 
 - `model`
 - `workflow-run`
 - `capability`
+- `assets`
+- `run`, `video`, `image`
 - `process-run`
 
 Final machine-readable JSON is printed to stdout. Progress JSON lines, when requested, are printed to stderr.
@@ -104,6 +106,8 @@ python tools/modly-cli/agent.py capability list
 python tools/modly-cli/agent.py process-run status <run_id>
 ```
 
+`capability list` is the one call that says everything the running app can do: its data types (`image`, `video`, `audio`, `mesh`, `text`, `scene`, `frames`), every operation and extension with its process id, input and output type and params, and which video encoder is in use.
+
 If the contract is absent, the CLI fails closed:
 
 ```json
@@ -113,6 +117,108 @@ If the contract is absent, the CLI fails closed:
   "message": "This process is not available through the canonical process-run contract."
 }
 ```
+
+## Video, Images and Workspace Files
+
+Everything here works on files inside Modly's workspace and names them by **workspace-relative path** (`Videos/clip.mp4`). No operation changes its input: each writes a new file and reports where.
+
+Find files, or bring one in from disk:
+
+```bash
+python tools/modly-cli/agent.py assets list --type video
+python tools/modly-cli/agent.py assets list --type frames --since 1796680000
+python tools/modly-cli/agent.py assets import ~/Downloads/clip.mov
+```
+
+`assets import` copies the file into the workspace `Inputs` folder (never overwriting) and prints its `relative_path`.
+
+Run an operation and wait for the result:
+
+```bash
+python tools/modly-cli/agent.py video ops
+python tools/modly-cli/agent.py video probe Inputs/clip.mov
+python tools/modly-cli/agent.py video trim Inputs/clip.mov --set start=2 --set end=7.5
+python tools/modly-cli/agent.py video extract-frames Inputs/clip.mov --set fps=12
+python tools/modly-cli/agent.py image ops
+python tools/modly-cli/agent.py image crop Images/frame.png --set left=10 --set right=10
+```
+
+`video ops` and `image ops` list each operation with its params. The video operations are `probe`, `thumbnail`, `extract_frames`, `frames_to_video`, `trim`, `resize`, `fps_convert`, `concat`, `add_audio`, `extract_audio`, `to_gif` and `to_webm`; dashes work in place of underscores. `--set key=value` sets one param: the value is read as JSON when it parses (`2`, `true`, `["a.mp4","b.mp4"]`) and as text otherwise (`libx264`).
+
+`run` does the same for anything with a process id, including process extensions and models:
+
+```bash
+python tools/modly-cli/agent.py run extension/video-tools/stabilize Inputs/clip.mov --set smoothing=20
+python tools/modly-cli/agent.py run video/to_webm Videos/clip-stabilized-....mp4 --no-wait
+python tools/modly-cli/agent.py process-run wait <run_id>
+```
+
+A finished run prints the two fields to chain on:
+
+```json
+{
+  "ok": true,
+  "relative_path": "Videos/clip-trim-20261207-171144-4bf21a.mp4",
+  "output_path": "/absolute/path/to/workspace/Videos/clip-trim-20261207-171144-4bf21a.mp4",
+  "run": {"kind": "processRun", "id": "..."},
+  "status": {"status": "done", "details": {"encoder": "h264_vaapi", "width": 1920, "height": 1080, "fps": 30.0, "duration": 5.5}, "next": []}
+}
+```
+
+Pass `relative_path` to the next command. A failed run exits 1 with `code: "PROCESS_RUN_FAILED"` and the reason in `message`; a cancelled one with `PROCESS_RUN_CANCELLED`. When `--timeout` runs out the run is left going, the exit code is 1 with `code: "TIMEOUT"`, and the message gives the `process-run wait` command that picks it up. `--no-wait` returns at once with `meta.wait_command`, `meta.status_command` and `meta.cancel_command`.
+
+**Retrying safely.** A run belongs to Modly, not to the command that started it, so it keeps going if your call is cut off. Give every run you start your own id with `--request-key <id>`. If the call ends before you see the answer, run the same command again with the same key: you get the run that is already going (`status.reused: true`), not a second one. Use a new key for a new request; the same key with a different process is refused with HTTP 409.
+
+**Keep single waits short.** Several agent hosts end a tool call after 60 seconds. For anything that may take longer, start it with `--no-wait` (or `--timeout 40`) and pick it up with `process-run wait <run_id> --timeout 40`, repeating until the status is `done`, `error` or `cancelled`.
+
+**How inputs are read.** `capability list` returns `input_conventions`: what `path`, `text`, `params`, `mesh_path`, `collection` and `install` mean for each kind of process. Read it once instead of guessing field names.
+
+Encoding uses the GPU when it works (VAAPI on Linux, AMF on Windows) and software x264 otherwise; `status.details.encoder` says which one ran. Force one with `--set encoder=libx264`.
+
+`image remove-background` needs a one-time download of about 250 MB. Without `--install` it stops and says so; ask the user, then run it again with `--install`.
+
+JavaScript process extensions only run inside the app: `run` answers with that reason, and they belong in a workflow instead. `capability list` marks each extension `headless: true` or `false`.
+
+### Recipes
+
+Change every frame of a clip, then rebuild it with its sound:
+
+```bash
+cli="python tools/modly-cli/agent.py --compact"
+field() { python -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+
+frames=$($cli video extract-frames Inputs/clip.mov | field output_path)   # folder of frame_000001.png, ...
+edited="$frames-edited"; mkdir "$edited"
+for frame in "$frames"/frame_*.png; do
+  out=$($cli image crop "$frame" --set top=10 --set bottom=10 | field output_path)
+  mv "$out" "$edited/$(basename "$frame")"
+done
+cp "$frames/frames.json" "$edited/"
+$cli video frames-to-video "$edited" --set audio=Inputs/clip.mov
+```
+
+Paths inside the workspace may be given absolute, as here, or workspace-relative. Each image operation writes its result to `Images/` under a new name, so the loop moves it back to the frame's own name: `frames_to_video` takes the files in name order. It reads the frame rate from `frames.json` (written by `extract_frames`), so the rebuilt clip keeps the original timing; without that file, pass `--set fps=<rate>`. Any process that takes an image works in the loop, `run extension/<id> "$frame"` included.
+
+Put a voice or music track on a video:
+
+```bash
+python tools/modly-cli/agent.py assets import ./narration.wav
+python tools/modly-cli/agent.py video add-audio Videos/scene.mp4 --set audio=Inputs/narration.wav --set mode=replace
+```
+
+`mode=mix` keeps the video's own sound under the new track. The result is as long as the video; `--set fit=shortest` stops at the shorter of the two.
+
+Steady a shaky clip and make a small copy to share:
+
+```bash
+python tools/modly-cli/agent.py --compact run extension/video-tools/stabilize Inputs/shaky.mp4
+python tools/modly-cli/agent.py --compact video to-webm Videos/shaky-stabilized-<stamp>.mp4
+python tools/modly-cli/agent.py --compact video to-gif Videos/shaky-stabilized-<stamp>.mp4 --set width=480 --set fps=12
+```
+
+## MCP Server
+
+`api/mcp_server.py` offers the same surface to MCP clients over stdio: `modly_catalog`, `modly_list_assets`, `modly_import_file`, `modly_run`, `modly_run_status`, `modly_cancel_run`, and one tool per operation built from the running app's catalog (`modly_video_trim`, `modly_image_crop`, `modly_mesh_prepare_for_web`, ...). Tool results are the same run JSON as above. Every run tool takes `request_key` (same meaning as `--request-key`) and `wait_seconds`, which is capped at 45: a longer run answers with `status: running`, its `run_id` and a hint to call `modly_run_status`.
 
 ## Model Selection
 
@@ -162,7 +268,7 @@ python tools/modly-cli/agent.py experimental generate-from-workflow \
 
 ## Hidden Helper Aliases
 
-The top-level `status`, `export`, and `batch` helpers remain parseable for older scripts and agent ergonomics, but root help does not present them as canonical automation primitives. Prefer `health`, `model`, `workflow-run`, `capability`, and `process-run` when documenting the supported contract.
+The top-level `status`, `export`, and `batch` helpers remain parseable for older scripts and agent ergonomics, but root help does not present them as canonical automation primitives. Prefer `health`, `model`, `workflow-run`, `capability`, `assets`, `run`, `video`, `image` and `process-run` when documenting the supported contract.
 
 ## Batch Workflow
 
@@ -188,4 +294,5 @@ Manifest files may be a JSON list, or an object with `jobs` or `images`. Each en
 - [ ] `python tools/modly-cli/agent.py generate --image <image> --output <mesh>` returns `ok: true`, `run.kind: workflowRun`, and recovery metadata.
 - [ ] The reported `export_path` exists and has non-zero size when export is enabled.
 - [ ] `python tools/modly-cli/agent.py workflow-run status <run_id>` can resume polling from metadata.
+- [ ] `python tools/modly-cli/agent.py video probe <workspace video>` returns `ok: true` with the clip's size and duration in `status.details`.
 - [ ] `python tools/modly-cli/test_agent.py` passes.

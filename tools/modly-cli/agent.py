@@ -241,6 +241,8 @@ def _recovery_meta(base_url: str, run_id: str, *, legacy: bool = False, kind: st
         "cancel_command": f"{prefix} {cancel} {run_id}",
         "legacy": legacy,
     }
+    if kind == "process-run" and not legacy:
+        meta["wait_command"] = f"{prefix} process-run wait {run_id}"
     if extra:
         meta.update(extra)
     return meta
@@ -1173,6 +1175,174 @@ def cmd_process_run_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+PROCESS_RUN_TERMINAL = ("done", "error", "cancelled")
+ASSET_TYPES = ("image", "video", "audio", "mesh", "text", "scene", "frames")
+
+
+def _set_params(pairs: list[str] | None) -> dict[str, Any]:
+    """`--set key=value` pairs as params. A value that parses as JSON is used as
+    JSON (2, true, ["a.mp4","b.mp4"]); anything else stays a string (libx264)."""
+    params: dict[str, Any] = {}
+    for pair in pairs or []:
+        key, separator, raw = pair.partition("=")
+        if not separator or not key.strip():
+            raise ModlyCliError(f"--set takes key=value, got: {pair}", code="INVALID_ARGUMENTS")
+        try:
+            params[key.strip()] = json.loads(raw)
+        except json.JSONDecodeError:
+            params[key.strip()] = raw
+    return params
+
+
+def _poll_process_run(args: argparse.Namespace, *, base_url: str, run_id: str) -> dict[str, Any]:
+    """Wait for a process run to end. A run still going at the timeout is not
+    stopped: the error names the command that picks it up again."""
+    deadline = time.monotonic() + args.timeout
+    last: dict[str, Any] = {}
+    while True:
+        status = _request_json("GET", f"{base_url}/process-runs/{urllib.parse.quote(str(run_id))}", timeout=args.request_timeout)
+        last = status if isinstance(status, dict) else {"raw": status}
+        state = last.get("status")
+        if state in PROCESS_RUN_TERMINAL:
+            return last
+        if getattr(args, "progress", False) and not getattr(args, "quiet", False):
+            print(json.dumps({"phase": "process-run", "run_id": run_id, "status": state, "progress": last.get("progress", 0), "step": last.get("step") or ""}), file=sys.stderr)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(args.poll)
+    meta = _recovery_meta(base_url, run_id, kind="process-run")
+    raise ModlyCliError(
+        f"Process run {run_id} is still {last.get('status')} after {args.timeout:g} s. It keeps running: {meta['wait_command']}",
+        code="TIMEOUT",
+    )
+
+
+def _process_run_result(base_url: str, status: dict[str, Any]) -> dict[str, Any]:
+    """The final JSON for a finished run; raises when it did not end well."""
+    run_id = str(status.get("run_id") or "")
+    state = status.get("status")
+    if state == "error":
+        raise ModlyCliError(str(status.get("error") or f"Process run {run_id} failed"), code="PROCESS_RUN_FAILED")
+    if state == "cancelled":
+        raise ModlyCliError(f"Process run {run_id} was cancelled", code="PROCESS_RUN_CANCELLED")
+    output = status.get("output") if isinstance(status.get("output"), dict) else {}
+    return {
+        "ok": True,
+        "base_url": base_url,
+        "run": {"kind": "processRun", "id": run_id},
+        "status": status,
+        # The two fields a caller chains on: where the result is, for Modly and for the disk.
+        "relative_path": output.get("relative_path"),
+        "output_path": output.get("path"),
+    }
+
+
+def _run_process(args: argparse.Namespace, process: str, payload: dict[str, Any]) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    request: dict[str, Any] = {"process": process, "input": payload}
+    if getattr(args, "request_key", None):
+        request["request_key"] = args.request_key
+    body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+    started = _request_supported_contract("POST", f"{base_url}/process-runs", timeout=args.request_timeout, data=body, headers={"Content-Type": "application/json"})
+    run_id = str(started.get("run_id") or "") if isinstance(started, dict) else ""
+    if not run_id:
+        raise ModlyCliError(f"The server did not return a run id: {started}", code="INVALID_JSON_RESPONSE")
+    if getattr(args, "no_wait", False):
+        _json_print({
+            "ok": True, "base_url": base_url, "run": {"kind": "processRun", "id": run_id}, "status": started,
+            "meta": _recovery_meta(base_url, run_id, kind="process-run"),
+        }, compact=args.compact)
+        return 0
+    _json_print(_process_run_result(base_url, _poll_process_run(args, base_url=base_url, run_id=run_id)), compact=args.compact)
+    return 0
+
+
+def _run_payload(args: argparse.Namespace) -> dict[str, Any]:
+    params = {**_parse_params(getattr(args, "params_json", None), getattr(args, "params_file", None)), **_set_params(getattr(args, "set", None))}
+    payload: dict[str, Any] = {"params": params}
+    if getattr(args, "path", None):
+        payload["path"] = args.path
+    if getattr(args, "text", None):
+        payload["text"] = args.text
+    if getattr(args, "install", False):
+        payload["install"] = True
+    return payload
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    return _run_process(args, args.process, _run_payload(args))
+
+
+def _cmd_op(family: str):
+    """`video <op> <path>` and `image <op> <path>`: `<op>` may use dashes."""
+    def command(args: argparse.Namespace) -> int:
+        operation = args.op.replace("-", "_")
+        if operation == "ops":
+            base_url = args.base_url.rstrip("/")
+            _require_health(base_url, args.request_timeout)
+            data = _request_supported_contract("GET", f"{base_url}/catalog/ops?family={family}", timeout=args.request_timeout)
+            _json_print({"ok": True, "base_url": base_url, "ops": data.get("ops", []) if isinstance(data, dict) else data}, compact=args.compact)
+            return 0
+        if not getattr(args, "path", None):
+            raise ModlyCliError(f"{family} {args.op} needs a workspace-relative path", code="INVALID_ARGUMENTS")
+        return _run_process(args, f"{family}/{operation}", _run_payload(args))
+    return command
+
+
+def cmd_process_run_wait(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    _json_print(_process_run_result(base_url, _poll_process_run(args, base_url=base_url, run_id=args.run_id)), compact=args.compact)
+    return 0
+
+
+def cmd_assets_list(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    query: dict[str, Any] = {"limit": args.limit}
+    if args.type:
+        query["type"] = args.type
+    if args.folder:
+        query["folder"] = args.folder
+    if args.since is not None:
+        query["since"] = args.since
+    data = _request_supported_contract("GET", f"{base_url}/catalog/assets?{urllib.parse.urlencode(query)}", timeout=args.request_timeout)
+    _json_print({"ok": True, "base_url": base_url, **(data if isinstance(data, dict) else {"assets": data})}, compact=args.compact)
+    return 0
+
+
+def cmd_assets_import(args: argparse.Namespace) -> int:
+    base_url = args.base_url.rstrip("/")
+    _require_health(base_url, args.request_timeout)
+    source = Path(args.path).expanduser().resolve()
+    body: dict[str, Any] = {"path": str(source)}
+    if args.folder:
+        body["folder"] = args.folder
+    data = _request_supported_contract(
+        "POST", f"{base_url}/catalog/import", timeout=max(args.request_timeout, 600),
+        data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"},
+    )
+    described = data if isinstance(data, dict) else {}
+    _json_print({
+        "ok": True, "base_url": base_url, "asset": data,
+        "relative_path": described.get("relative_path"), "output_path": described.get("path"),
+    }, compact=args.compact)
+    return 0
+
+
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--set", action="append", metavar="KEY=VALUE", help="One param; repeat for more. The value is read as JSON when it parses (2, true, [\"a.mp4\"]), else as text")
+    parser.add_argument("--params-json", help="Params as a JSON object")
+    parser.add_argument("--params-file", help="Path to a JSON object of params")
+    parser.add_argument("--install", action="store_true", help="Allow the one-time download the run said it needs")
+    parser.add_argument("--no-wait", action="store_true", help="Print the run id and return at once instead of waiting")
+    parser.add_argument("--request-key", help="An id you choose for this request. Running the same command again with the same key returns the run it already started instead of starting another")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS, help=f"Seconds to wait for the result (default: {DEFAULT_TIMEOUT_SECONDS})")
+    parser.add_argument("--poll", type=float, default=DEFAULT_POLL_SECONDS, help=f"Seconds between status checks (default: {DEFAULT_POLL_SECONDS:g})")
+    parser.add_argument("--progress", action="store_true", help="Print progress lines to stderr while waiting")
+
+
 def _add_comfy_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--workflow", default="Trellis2Workflow", help="ComfyUI API-format workflow path or saved workflow name (default: Trellis2Workflow)")
     parser.add_argument("--prompt", help="Prompt text to inject into the first positive text/prompt input")
@@ -1240,7 +1410,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--request-timeout", type=float, default=30, help="Per-request timeout in seconds (default: 30)")
     parser.add_argument("--compact", action="store_true", help="Print compact one-line JSON")
     parser.add_argument("--quiet", action="store_true", help="Suppress progress output; final JSON is still printed")
-    canonical_commands = "{health,model,workflow-run,capability,process-run,generate,dev,experimental,legacy}"
+    canonical_commands = "{health,model,workflow-run,capability,assets,run,video,image,process-run,generate,dev,experimental,legacy}"
     sub = parser.add_subparsers(dest="command", required=True, metavar=canonical_commands)
 
     health = sub.add_parser("health", help="Check that Modly's local API is reachable")
@@ -1290,6 +1460,39 @@ def build_parser() -> argparse.ArgumentParser:
     process_cancel = process_sub.add_parser("cancel", help="Cancel a process run")
     process_cancel.add_argument("run_id")
     process_cancel.set_defaults(func=cmd_process_run_cancel)
+    process_wait = process_sub.add_parser("wait", help="Wait for a process run to end and print its result")
+    process_wait.add_argument("run_id")
+    process_wait.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    process_wait.add_argument("--poll", type=float, default=DEFAULT_POLL_SECONDS)
+    process_wait.add_argument("--progress", action="store_true")
+    process_wait.set_defaults(func=cmd_process_run_wait)
+
+    assets = sub.add_parser("assets", help="Find files in the workspace, or bring one in")
+    assets_sub = assets.add_subparsers(dest="assets_command", required=True)
+    assets_list = assets_sub.add_parser("list", help="List workspace files, newest first")
+    assets_list.add_argument("--type", choices=ASSET_TYPES, help="Only this kind of file")
+    assets_list.add_argument("--folder", help="Workspace-relative folder to list")
+    assets_list.add_argument("--since", type=float, help="Only files modified after this Unix time")
+    assets_list.add_argument("--limit", type=int, default=50)
+    assets_list.set_defaults(func=cmd_assets_list)
+    assets_import = assets_sub.add_parser("import", help="Copy a file from disk into the workspace")
+    assets_import.add_argument("path", help="File on disk")
+    assets_import.add_argument("--folder", help="Workspace folder to copy into (default: Inputs)")
+    assets_import.set_defaults(func=cmd_assets_import)
+
+    run = sub.add_parser("run", help="Run any operation, process extension or model on a workspace file and wait for the result")
+    run.add_argument("process", help="Process id from `capability list`, e.g. video/trim or extension/video-tools/stabilize")
+    run.add_argument("path", nargs="?", help="Workspace-relative input path")
+    run.add_argument("--text", help="Text input (a prompt), for processes that take text")
+    _add_run_options(run)
+    run.set_defaults(func=cmd_run)
+
+    for family, noun in (("video", "video"), ("image", "image")):
+        op_parser = sub.add_parser(family, help=f"Run a {noun} operation: `{family} ops` lists them, `{family} <op> <path>` runs one")
+        op_parser.add_argument("op", help="`ops`, or an operation id (dashes allowed: extract-frames)")
+        op_parser.add_argument("path", nargs="?", help="Workspace-relative input path")
+        _add_run_options(op_parser)
+        op_parser.set_defaults(func=_cmd_op(family))
 
     gen = sub.add_parser("generate", help="Generate a 3D mesh from an image, wait, export it, and print JSON")
     _add_generation_options(gen, image=True, output=True)
@@ -1381,6 +1584,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = None
+    # Output is always JSON, so a `--json` flag (which agents add out of habit) is accepted anywhere and changes nothing.
+    argv = [arg for arg in (sys.argv[1:] if argv is None else argv) if arg != "--json"]
     try:
         args = parser.parse_args(argv)
         return int(args.func(args))

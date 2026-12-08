@@ -589,3 +589,36 @@ test('validateInstallManifest sees object-shaped scene slots as scene inputs', (
     nodes: [{ id: 'run', inputs: [{ type: 'scene' }] }],
   }, files, 'repository'), /scene input and output are supported only for model nodes/)
 })
+
+test('video is accepted as input and output for model and process nodes', () => {
+  const mod = loadModule()
+  const modelFiles = { hasEntryFile: () => false, hasGeneratorFile: () => true }
+  const processFiles = { hasEntryFile: () => true, hasGeneratorFile: () => false }
+  for (const node of [
+    { id: 'restyle', input: 'video', output: 'video' },
+    { id: 'animate', input: 'image', output: 'video' },
+    { id: 'text-to-video', input: 'text', output: 'video' },
+    { id: 'keyframe', input: 'video', output: 'image' },
+  ]) {
+    assert.doesNotThrow(() => mod.validateInstallManifest({ id: 'video-model', generator_class: 'Generator', nodes: [node] }, modelFiles, 'repository'), node.id)
+    assert.doesNotThrow(() => mod.validateInstallManifest({ id: 'video-proc', type: 'process', entry: 'processor.py', nodes: [node] }, processFiles, 'repository'), node.id)
+  }
+})
+
+test('a model takes video as its single input; a process node may combine it with other inputs', () => {
+  const mod = loadModule()
+  const modelFiles = { hasEntryFile: () => false, hasGeneratorFile: () => true }
+  const processFiles = { hasEntryFile: () => true, hasGeneratorFile: () => false }
+  const mixed = [
+    { id: 'mixed', input: 'video', inputs: ['video', 'text'], output: 'video' },
+    { id: 'listed', input: 'video', inputs: ['video'], output: 'video' },
+    { id: 'hidden', input: 'image', inputs: ['image', 'video'], output: 'video' },
+  ]
+  for (const node of mixed) {
+    assert.throws(
+      () => mod.validateInstallManifest({ id: 'bad', generator_class: 'Generator', nodes: [node] }, modelFiles, 'repository'),
+      new RegExp(`${node.id} must declare video as its single input field`),
+    )
+    assert.doesNotThrow(() => mod.validateInstallManifest({ id: 'proc', type: 'process', entry: 'processor.py', nodes: [node] }, processFiles, 'repository'), node.id)
+  }
+})

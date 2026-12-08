@@ -249,10 +249,10 @@ def main() -> None:
                 if hasattr(model_input, "kind"):
                     if not isinstance(params, dict):
                         raise ValueError("Model params must be an object")
-                    from services.artifact_input import RESERVED_ARTIFACT_PARAMS
+                    from services.artifact_input import RESERVED_ARTIFACT_PARAMS, artifact_path_param
                     params = {key: value for key, value in params.items()
                               if key not in RESERVED_ARTIFACT_PARAMS}
-                    params["scene_manifest_path"] = str(model_input.path)
+                    params[artifact_path_param(model_input.kind)] = str(model_input.path)
                 if msg.get("outputs_dir"):
                     gen.outputs_dir = Path(msg["outputs_dir"])
                     gen.outputs_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +279,9 @@ def main() -> None:
                         except (OSError, ValueError) as exc:
                             raise ValueError("Generated scene output is outside the workspace") from exc
                         output_path = validate_scene_input(WORKSPACE_DIR, relative_output.as_posix())
+                    elif node.get("output") == "video":
+                        from services.video_input import validate_video_output
+                        output_path = validate_video_output(WORKSPACE_DIR, Path(output_path))
                     send({"type": "done", "id": rid, "output_path": str(output_path)})
                 except Exception as exc:
                     # Detect GenerationCancelled by name to avoid import issues

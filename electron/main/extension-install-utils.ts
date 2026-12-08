@@ -106,6 +106,11 @@ export function assertSupportedSceneNodeShape(
   if (kind === 'model' && usesSceneInput && (node.inputs !== undefined || node.input !== 'scene')) {
     throw new Error(`manifest.json: ${node.id ?? 'node'} must declare scene as its single input field`)
   }
+  // A model reads a video as a workspace path, not as uploaded bytes, so it
+  // cannot share a model node with other inputs. Process nodes take any mix.
+  if (kind === 'model' && declaredInputs.includes('video') && (node.inputs !== undefined || node.input !== 'video')) {
+    throw new Error(`manifest.json: ${node.id ?? 'node'} must declare video as its single input field`)
+  }
 }
 
 /**

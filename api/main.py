@@ -13,7 +13,7 @@ ensure_utf8_stdio()  # must run before any print/logging hits the pipe
 
 from services import api_guard
 
-from routers import generation, model, optimize, status, settings, extensions, export, workflow_runs, agent, llm, image
+from routers import generation, model, optimize, status, settings, extensions, export, workflow_runs, agent, llm, image, video, catalog
 
 
 @asynccontextmanager
@@ -63,6 +63,8 @@ app.include_router(workflow_runs.router,   prefix="/workflow-runs")
 app.include_router(agent.router)
 app.include_router(llm.router,             prefix="/llm")
 app.include_router(image.router,           prefix="/image")
+app.include_router(video.router,           prefix="/video")
+app.include_router(catalog.router)
 
 # Serve generated files from workspace — dynamic so path changes take effect immediately
 @app.get("/workspace/{full_path:path}")

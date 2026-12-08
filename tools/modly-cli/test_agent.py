@@ -570,7 +570,194 @@ class ServeConfigTests(unittest.TestCase):
             self.assertIn("PYTHONUNBUFFERED", env)
 
 
+class ProcessCommandTests(unittest.TestCase):
+    """`run`, `video`, `image` and `assets`: the commands that drive process runs."""
+
+    def _args(self, **overrides: object) -> SimpleNamespace:
+        values = dict(
+            base_url="http://example.test", request_timeout=1, compact=True, quiet=True, progress=False,
+            timeout=5.0, poll=0.0, no_wait=False, install=False, set=None, params_json=None, params_file=None,
+            path="Inputs/a.mp4", text=None, request_key=None,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def _fake(self, statuses: list[dict], calls: list[tuple[str, str, object]]):
+        remaining = list(statuses)
+
+        def fake_request(method: str, url: str, *, timeout: float, data: bytes | None = None, **_: object) -> object:
+            calls.append((method, url, json.loads(data) if data else None))
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            if method == "POST" and url.endswith("/process-runs"):
+                return {"run_id": "run-1", "status": "pending"}
+            if "/process-runs/run-1" in url:
+                return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+            raise AssertionError(url)
+
+        return fake_request
+
+    def test_request_key_is_sent_with_the_run_and_left_out_otherwise(self) -> None:
+        done = {"run_id": "run-1", "status": "done", "progress": 100, "output": None, "details": {}, "error": None}
+        for key, expected in (("retry-7", {"process": "video/probe", "input": {"params": {}, "path": "Inputs/a.mp4"}, "request_key": "retry-7"}),
+                              (None, {"process": "video/probe", "input": {"params": {}, "path": "Inputs/a.mp4"}})):
+            calls: list[tuple[str, str, object]] = []
+            with self.subTest(key=key), patch.object(agent, "_request_json", self._fake([done], calls)), redirect_stdout(io.StringIO()):
+                self.assertEqual(agent.cmd_run(self._args(process="video/probe", request_key=key)), 0)
+                self.assertEqual([body for method, url, body in calls if method == "POST"], [expected])
+        parsed = agent.build_parser().parse_args(["video", "trim", "a.mp4", "--request-key", "k1"])
+        self.assertEqual(parsed.request_key, "k1")
+
+    def test_set_params_reads_json_values_and_keeps_plain_text(self) -> None:
+        params = agent._set_params(["fps=2", "audio=Inputs/a.wav", 'clips=["a.mp4","b.mp4"]', "keep=true", "note=a=b"])
+        self.assertEqual(params, {"fps": 2, "audio": "Inputs/a.wav", "clips": ["a.mp4", "b.mp4"], "keep": True, "note": "a=b"})
+
+    def test_set_params_rejects_a_pair_without_a_key(self) -> None:
+        for bad in ("fps", "=2"):
+            with self.subTest(bad=bad), self.assertRaises(agent.ModlyCliError) as ctx:
+                agent._set_params([bad])
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENTS")
+
+    def test_video_op_waits_and_prints_the_output_paths(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+        done = {
+            "run_id": "run-1", "status": "done", "progress": 100,
+            "output": {"relative_path": "Videos/a-trim.mp4", "path": "/ws/Videos/a-trim.mp4", "type": "video"},
+        }
+        fake = self._fake([{"run_id": "run-1", "status": "running", "progress": 40}, done], calls)
+        args = self._args(op="extract-frames", set=["fps=2"], params_json='{"start": 1}')
+        with patch.object(agent, "_request_json", fake), redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(agent._cmd_op("video")(args), 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["relative_path"], "Videos/a-trim.mp4")
+        self.assertEqual(payload["output_path"], "/ws/Videos/a-trim.mp4")
+        self.assertEqual(payload["run"], {"kind": "processRun", "id": "run-1"})
+        started = next(body for method, url, body in calls if method == "POST")
+        # Dashes in the op name become underscores; --set wins over --params-json.
+        self.assertEqual(started, {"process": "video/extract_frames", "input": {"params": {"start": 1, "fps": 2}, "path": "Inputs/a.mp4"}})
+
+    def test_failed_and_cancelled_runs_raise_with_their_own_codes(self) -> None:
+        cases = [
+            ({"run_id": "run-1", "status": "error", "error": "path not found: Inputs/a.mp4"}, "PROCESS_RUN_FAILED", "path not found"),
+            ({"run_id": "run-1", "status": "cancelled"}, "PROCESS_RUN_CANCELLED", "cancelled"),
+        ]
+        for status, code, text in cases:
+            with self.subTest(code=code):
+                fake = self._fake([status], [])
+                with patch.object(agent, "_request_json", fake), self.assertRaises(agent.ModlyCliError) as ctx:
+                    agent._cmd_op("video")(self._args(op="trim"))
+                self.assertEqual(ctx.exception.code, code)
+                self.assertIn(text, ctx.exception.message)
+
+    def test_no_wait_returns_the_commands_that_pick_the_run_up(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+        fake = self._fake([{"run_id": "run-1", "status": "running"}], calls)
+        args = self._args(process="extension/video-tools/stabilize", no_wait=True, install=True, text="hi")
+        with patch.object(agent, "_request_json", fake), redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(agent.cmd_run(args), 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("process-run wait run-1", payload["meta"]["wait_command"])
+        self.assertIn("process-run cancel run-1", payload["meta"]["cancel_command"])
+        # No status poll: the command returned as soon as the run was filed.
+        self.assertFalse([url for method, url, _ in calls if method == "GET" and "/process-runs/" in url])
+        started = next(body for method, url, body in calls if method == "POST")
+        self.assertEqual(started["input"], {"params": {}, "path": "Inputs/a.mp4", "text": "hi", "install": True})
+
+    def test_timeout_leaves_the_run_going_and_names_the_wait_command(self) -> None:
+        fake = self._fake([{"run_id": "run-1", "status": "running", "progress": 10}], [])
+        with patch.object(agent, "_request_json", fake), self.assertRaises(agent.ModlyCliError) as ctx:
+            agent.cmd_process_run_wait(self._args(run_id="run-1", timeout=0.0))
+        self.assertEqual(ctx.exception.code, "TIMEOUT")
+        self.assertIn("process-run wait run-1", ctx.exception.message)
+
+    def test_op_without_a_path_is_an_argument_error(self) -> None:
+        fake = self._fake([], [])
+        with patch.object(agent, "_request_json", fake), self.assertRaises(agent.ModlyCliError) as ctx:
+            agent._cmd_op("image")(self._args(op="crop", path=None))
+        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENTS")
+
+    def test_ops_lists_one_family(self) -> None:
+        def fake_request(method: str, url: str, *, timeout: float, **_: object) -> object:
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            self.assertTrue(url.endswith("/catalog/ops?family=video"), url)
+            return {"ops": [{"id": "trim", "process": "video/trim"}]}
+
+        with patch.object(agent, "_request_json", fake_request), redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(agent._cmd_op("video")(self._args(op="ops", path=None)), 0)
+        self.assertEqual(json.loads(buf.getvalue())["ops"], [{"id": "trim", "process": "video/trim"}])
+
+    def test_assets_list_sends_only_the_filters_given(self) -> None:
+        urls: list[str] = []
+
+        def fake_request(method: str, url: str, *, timeout: float, **_: object) -> object:
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            urls.append(url)
+            return {"assets": [{"relative_path": "Videos/a.mp4", "type": "video"}], "total": 1}
+
+        args = SimpleNamespace(base_url="http://example.test", request_timeout=1, compact=True, type="video", folder=None, since=12.5, limit=3)
+        with patch.object(agent, "_request_json", fake_request), redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(agent.cmd_assets_list(args), 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["assets"][0]["relative_path"], "Videos/a.mp4")
+        self.assertEqual(urls, ["http://example.test/catalog/assets?limit=3&type=video&since=12.5"])
+
+    def test_assets_import_sends_an_absolute_path(self) -> None:
+        bodies: list[dict] = []
+
+        def fake_request(method: str, url: str, *, timeout: float, data: bytes | None = None, **_: object) -> object:
+            if url.endswith("/health"):
+                return {"status": "ok"}
+            bodies.append(json.loads(data or b"{}"))
+            return {"relative_path": "Inputs/clip.mov", "path": "/ws/Inputs/clip.mov", "imported": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mov"
+            source.write_bytes(b"x")
+            args = SimpleNamespace(base_url="http://example.test", request_timeout=1, compact=True, path=str(source), folder="Inputs")
+            with patch.object(agent, "_request_json", fake_request), redirect_stdout(io.StringIO()) as buf:
+                self.assertEqual(agent.cmd_assets_import(args), 0)
+            self.assertEqual(bodies, [{"path": str(source.resolve()), "folder": "Inputs"}])
+        self.assertEqual(json.loads(buf.getvalue())["relative_path"], "Inputs/clip.mov")
+
+    def test_new_commands_parse(self) -> None:
+        parser = agent.build_parser()
+        cases = [
+            ["video", "ops"],
+            ["video", "extract-frames", "Inputs/a.mp4", "--set", "fps=2", "--set", "start=1"],
+            ["image", "crop", "Images/a.png", "--params-json", "{}", "--no-wait"],
+            ["run", "extension/video-tools/stabilize", "Inputs/a.mp4", "--install", "--timeout", "30"],
+            ["run", "model/some-model", "--text", "a red chair"],
+            ["assets", "list", "--type", "video", "--since", "1.5"],
+            ["assets", "import", "clip.mov"],
+            ["process-run", "wait", "abc", "--progress"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                self.assertTrue(callable(parser.parse_args(argv).func))
+
+
 class ParserTests(unittest.TestCase):
+    def test_a_json_flag_is_accepted_anywhere_and_changes_nothing(self) -> None:
+        seen: list[list[str]] = []
+        parser = agent.build_parser()
+        real_parse = parser.parse_args
+
+        def parse(argv: list[str]) -> object:
+            seen.append(list(argv))
+            args = real_parse(argv)
+            args.func = lambda _args: 0
+            return args
+
+        parser.parse_args = parse  # type: ignore[method-assign]
+        with patch.object(agent, "build_parser", return_value=parser):
+            for argv in (["--json", "video", "ops"], ["video", "ops", "--json"], ["video", "--json", "probe", "a.mp4"]):
+                with self.subTest(argv=argv):
+                    self.assertEqual(agent.main(argv), 0)
+        self.assertEqual(seen, [["video", "ops"], ["video", "ops"], ["video", "probe", "a.mp4"]])
+
     def test_canonical_dev_experimental_and_legacy_subcommands_parse(self) -> None:
         parser = agent.build_parser()
         cases = [

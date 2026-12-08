@@ -4,7 +4,7 @@ import type { ParamSchema, PickerIntent } from '@shared/types/electron.d'
 // Extension manifests request one with `pickerIntent` (or `picker_intent`) on
 // the param; params that don't set it keep the historical folder picker.
 
-export const PICKER_INTENTS = ['folder', 'image', 'mesh', 'text'] as const
+export const PICKER_INTENTS = ['folder', 'image', 'mesh', 'text', 'video'] as const
 
 /** Accessible name / tooltip for the browse button, per intent. */
 export const PICKER_LABELS: Record<PickerIntent, string> = {
@@ -12,6 +12,7 @@ export const PICKER_LABELS: Record<PickerIntent, string> = {
   image:  'Browse for an image file…',
   mesh:   'Browse for a 3D mesh file…',
   text:   'Browse for a text file…',
+  video:  'Browse for a video file…',
 }
 
 /** Just the members of `window.electron.fs` a param picker can reach for. */
@@ -20,6 +21,7 @@ export interface ParamPickerApi {
   selectImage:     () => Promise<string | null>
   selectMeshFile:  () => Promise<string | null>
   selectTextFile:  () => Promise<string | null>
+  selectVideoFile: () => Promise<string | null>
 }
 
 type PickerParam = Pick<ParamSchema, 'pickerIntent' | 'picker_intent'>
@@ -40,6 +42,7 @@ export function openParamPicker(param: PickerParam | undefined, fs: ParamPickerA
     case 'image': return fs.selectImage()
     case 'mesh':  return fs.selectMeshFile()
     case 'text':  return fs.selectTextFile()
+    case 'video': return fs.selectVideoFile()
     default:      return fs.selectDirectory()
   }
 }

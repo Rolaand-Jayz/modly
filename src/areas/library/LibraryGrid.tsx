@@ -3,7 +3,7 @@ import type { IconShape } from '@shared/pages/pageRegistry'
 import type { AssetCapability } from '@shared/types/assetLibrary'
 import { useAssetThumbnailUrl } from '@shared/thumbnails/assetThumbnailStore'
 import type { ProjectedAssetLibraryEntry } from '@areas/generate/assetLibraryProjection'
-import { describeAssetLibraryOpenability, isAssetLibraryEntryOpenable } from '@areas/generate/assetLibraryUi'
+import { describeAssetLibraryOpenability, isAssetLibraryEntryOpenable, isAssetLibraryEntryPlayable } from '@areas/generate/assetLibraryUi'
 import { computeGridLayout, moveGridIndex, scrollTopToReveal, visibleRowRange, type GridLayout } from './gridWindow'
 import { capabilityLabel, type LibraryViewMode } from './libraryView'
 
@@ -42,6 +42,10 @@ const CAPABILITY_ICONS: Record<AssetCapability | 'unknown', readonly IconShape[]
     ['line', { x1: 8, y1: 13, x2: 16, y2: 13 }],
     ['line', { x1: 8, y1: 17, x2: 13, y2: 17 }],
   ],
+  video: [
+    ['rect', { x: 3, y: 5, width: 18, height: 14, rx: 2 }],
+    ['path', { d: 'M10 9.5v5l4.5-2.5-4.5-2.5z' }],
+  ],
   unknown: [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 2 }]],
 }
 
@@ -62,9 +66,22 @@ export function formatEntryDate(entry: ProjectedAssetLibraryEntry): string | nul
 }
 
 /** The asset's thumbnail, or its capability icon until one is rendered (or if it fails to load). */
-export function Thumbnail({ entry, iconSize }: { entry: ProjectedAssetLibraryEntry, iconSize: number }): JSX.Element {
+export function Thumbnail({ entry, iconSize, videoUrl }: { entry: ProjectedAssetLibraryEntry, iconSize: number, videoUrl?: string }): JSX.Element {
   const url = useAssetThumbnailUrl(entry)
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  if (videoUrl && videoUrl !== failedUrl) {
+    // The first frame stands in as the poster: only the file's header and one frame are fetched.
+    return (
+      <video
+        src={`${videoUrl}#t=0.1`}
+        preload="metadata"
+        muted
+        playsInline
+        onError={() => setFailedUrl(videoUrl)}
+        className="pointer-events-none h-full w-full object-cover"
+      />
+    )
+  }
   if (url && url !== failedUrl) {
     return (
       <img
@@ -100,6 +117,8 @@ function Spinner(): JSX.Element {
 
 interface TileProps {
   entry: ProjectedAssetLibraryEntry
+  /** Set for a playable video: where its file streams from. */
+  videoUrl?: string
   selected: boolean
   opening: boolean
   tabStop: boolean
@@ -117,7 +136,9 @@ function tileA11y({ entry, selected, tabStop, onSelect, onOpen, onKeyDown }: Til
     'aria-disabled': !openable,
     'aria-label': entry.displayName,
     tabIndex: tabStop ? 0 : -1,
-    title: openable ? `${entry.workspacePath}\nDouble-click to open in Generate` : `${entry.workspacePath}\n${describeAssetLibraryOpenability(entry)}`,
+    title: isAssetLibraryEntryPlayable(entry)
+      ? `${entry.workspacePath}\nDouble-click to play`
+      : openable ? `${entry.workspacePath}\nDouble-click to open in Generate` : `${entry.workspacePath}\n${describeAssetLibraryOpenability(entry)}`,
     onClick: onSelect,
     onDoubleClick: onOpen,
     onKeyDown,
@@ -125,8 +146,8 @@ function tileA11y({ entry, selected, tabStop, onSelect, onOpen, onKeyDown }: Til
 }
 
 function GridTile(props: TileProps): JSX.Element {
-  const { entry, selected, opening, style } = props
-  const openable = isAssetLibraryEntryOpenable(entry)
+  const { entry, selected, opening, style, videoUrl } = props
+  const openable = isAssetLibraryEntryOpenable(entry) || isAssetLibraryEntryPlayable(entry)
   const date = formatEntryDate(entry)
   return (
     <div {...tileA11y(props, openable)} style={style} className="group absolute left-0 top-0 flex cursor-default select-none flex-col outline-none">
@@ -137,7 +158,7 @@ function GridTile(props: TileProps): JSX.Element {
             : 'border-zinc-800 group-hover:border-zinc-600 group-focus-visible:border-accent-light'}
           ${openable ? '' : 'opacity-45 grayscale'}`}
       >
-        <Thumbnail entry={entry} iconSize={34} />
+        <Thumbnail entry={entry} iconSize={34} videoUrl={videoUrl} />
         {!openable && <LockBadge />}
         {opening && <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/60"><Spinner /></div>}
       </div>
@@ -154,8 +175,8 @@ function GridTile(props: TileProps): JSX.Element {
 }
 
 function ListRow(props: TileProps): JSX.Element {
-  const { entry, selected, opening, style } = props
-  const openable = isAssetLibraryEntryOpenable(entry)
+  const { entry, selected, opening, style, videoUrl } = props
+  const openable = isAssetLibraryEntryOpenable(entry) || isAssetLibraryEntryPlayable(entry)
   const date = formatEntryDate(entry)
   return (
     <div
@@ -165,7 +186,7 @@ function ListRow(props: TileProps): JSX.Element {
         ${selected ? 'bg-accent/15 ring-1 ring-inset ring-accent/40' : 'hover:bg-zinc-800/50 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent-light'}`}
     >
       <div className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-md border border-zinc-800 bg-zinc-900 ${openable ? '' : 'opacity-45 grayscale'}`}>
-        <Thumbnail entry={entry} iconSize={18} />
+        <Thumbnail entry={entry} iconSize={18} videoUrl={videoUrl} />
         {opening && <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/60"><Spinner /></div>}
       </div>
       <div className="min-w-0 flex-1">
@@ -210,6 +231,8 @@ export interface LibraryGridProps {
   openingId: string | null
   onSelect: (entryId: string) => void
   onOpen: (entry: ProjectedAssetLibraryEntry) => void
+  /** Where a video entry streams from; its first frame becomes the tile's picture. */
+  videoUrlFor?: (entry: ProjectedAssetLibraryEntry) => string | undefined
   /** Scrolls this entry into view once (e.g. opened from another page); bump `revealKey` to repeat. */
   revealId?: string | null
   revealKey?: number
@@ -219,7 +242,7 @@ export interface LibraryGridProps {
  * Windowed grid/list: the scroll area has the full height of every row, but
  * only the rows in (or just around) the viewport are mounted.
  */
-export default function LibraryGrid({ entries, view, selectedId, openingId, onSelect, onOpen, revealId = null, revealKey = 0 }: LibraryGridProps): JSX.Element {
+export default function LibraryGrid({ entries, view, selectedId, openingId, onSelect, onOpen, videoUrlFor, revealId = null, revealKey = 0 }: LibraryGridProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null)
   const { width, height } = useElementSize(scrollRef)
   const [scrollTop, setScrollTop] = useState(0)
@@ -300,6 +323,7 @@ export default function LibraryGrid({ entries, view, selectedId, openingId, onSe
           const column = index % layout.columns
           const props: TileProps = {
             entry,
+            videoUrl: videoUrlFor?.(entry),
             selected: entry.id === selectedId,
             opening: entry.id === openingId,
             tabStop: entry.id === tabStopId,

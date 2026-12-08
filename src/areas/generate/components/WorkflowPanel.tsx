@@ -13,6 +13,7 @@ import { useWorkflowRunStore } from '@areas/workflows/workflowRunStore'
 import { useWaitButton } from '@areas/workflows/useWaitButton'
 import { buildAllWorkflowExtensions, getWorkflowExtension } from '@areas/workflows/mockExtensions'
 import { validateWorkflowPreflight } from '@areas/workflows/preflight'
+import { describeVideo, resultVideoOf, workspaceVideoUrl } from '@areas/workflows/videoUrl'
 import { mimeFromPath } from '@areas/workflows/nodes/imageUtils'
 import { SUPPORTED_IMAGE_TYPES, saveImageToWorkspace, takePastedImage, useImageHandoff } from '@shared/utils/imageInput'
 import type { WorkflowExtension } from '@areas/workflows/mockExtensions'
@@ -27,6 +28,9 @@ const TYPE_COLOR: Record<string, string> = {
   image: '#38bdf8',
   mesh:  '#a78bfa',
   text:  '#fbbf24',
+  audio: '#34d399',
+  scene: '#f472b6',
+  video: '#fb923c',
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -245,6 +249,76 @@ function ImageParamRow({ nodeId, nodes, onPatch, pasteTarget = false }: {
           {pasteTarget && <span className="text-[9px] text-zinc-600">or paste with Ctrl+V</span>}
         </button>
       )}
+    </div>
+  )
+}
+
+/** The video the last run of this workflow produced, playable in place. */
+function VideoResult({ source }: { source: string }) {
+  const apiUrl = useAppStore((s) => s.apiUrl)
+  const [facts, setFacts] = useState('')
+  const url = workspaceVideoUrl(source, '', apiUrl)
+  if (!url) return null
+  const name = source.split('/').pop() ?? source
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-zinc-300">Result</span>
+        <span className="text-[10px] text-zinc-500">{facts}</span>
+      </div>
+      <video key={url} src={url} controls preload="metadata" className="w-full max-h-52 rounded-lg bg-black"
+        onLoadedMetadata={(event) => {
+          const video = event.currentTarget
+          setFacts(describeVideo(video.videoWidth, video.videoHeight, video.duration))
+        }} />
+      <span className="text-[10px] text-zinc-500 truncate" title={source.replace(/^\/workspace\//, '')}>{name}</span>
+    </div>
+  )
+}
+
+function VideoParamRow({ nodeId, nodes, onPatch }: { nodeId: string; nodes: FlowNode[]; onPatch: PatchFn }) {
+  const node     = nodes.find((n) => n.id === nodeId)
+  const data     = node?.data as { params: Record<string, unknown> } | undefined
+  const filePath = data?.params.filePath as string | undefined
+  const fileName = (data?.params.fileName as string | undefined) ?? filePath?.split(/[\\/]/).pop()
+  const [busy, setBusy]   = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const browse = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      // A file from outside the workspace is copied into its Inputs folder first.
+      const p = await window.electron.fs.selectVideoFile()
+      if (!p) return
+      const name = p.split(/[\\/]/).pop() ?? p
+      onPatch(nodeId, { params: { ...(data?.params ?? {}), filePath: p, fileName: name } })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [nodeId, data?.params, onPatch])
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-1.5">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fb923c" strokeWidth="2">
+          <rect x="2" y="5" width="14" height="14" rx="2" />
+          <path d="M16 10l6-3v10l-6-3z" />
+        </svg>
+        <span className="text-[11px] font-medium text-zinc-300">Load Video</span>
+      </div>
+      <button onClick={browse} disabled={busy}
+        className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg transition-colors disabled:opacity-60 ${fileName
+          ? 'bg-zinc-800 hover:bg-zinc-700'
+          : 'border border-dashed border-zinc-700 hover:border-zinc-500 text-zinc-500 hover:text-zinc-300 justify-center'}`}>
+        <span className={`text-[10px] truncate ${fileName ? 'text-zinc-300 flex-1 text-left' : ''}`}>
+          {busy ? 'Copying into the workspace…' : fileName ?? 'Browse video…'}
+        </span>
+        {fileName && !busy && <span className="text-[9px] text-zinc-500 shrink-0">Change</span>}
+      </button>
+      {error && <p role="alert" className="text-[10px] text-amber-300">{error}</p>}
     </div>
   )
 }
@@ -520,6 +594,12 @@ function EmbeddedCanvas({ workflow, allExtensions }: {
   const showToast = useAppStore((s) => s.showToast)
   const { runState, run, cancel } = useWorkflowRunStore()
   const isRunning = runState.status === 'running' || runState.status === 'paused'
+  // The 3D viewer only shows meshes, so a video result is shown in this panel.
+  const ranHere = useWorkflowRunStore((s) => s.activeWorkflowId === workflow.id)
+  const nodeVideoOutputs = useWorkflowRunStore((s) => s.nodeVideoOutputs)
+  const resultVideo = ranHere && runState.status === 'done'
+    ? resultVideoOf(nodes, edges, nodeVideoOutputs)
+    : undefined
 
   // Update AddToScene node when run completes
   useEffect(() => {
@@ -542,8 +622,15 @@ function EmbeddedCanvas({ workflow, allExtensions }: {
     [nodes, edges],
   )
 
+  // What the workflow ends in decides how the run button reads.
+  const makesVideo = useMemo(() => {
+    const steps = sortedNodes.filter((n) => n.type === 'extensionNode' && n.data.enabled !== false)
+    const last = steps[steps.length - 1]
+    return Boolean(last) && getWorkflowExtension(last.data.extensionId ?? '', allExtensions)?.output === 'video'
+  }, [sortedNodes, allExtensions])
+
   const paramNodes = sortedNodes.filter((n) =>
-    (n.type === 'imageNode' || n.type === 'textNode' || n.type === 'meshNode' || n.type === 'extensionNode' || n.type === 'waitNode')
+    (n.type === 'imageNode' || n.type === 'textNode' || n.type === 'meshNode' || n.type === 'videoNode' || n.type === 'extensionNode' || n.type === 'waitNode')
     && (n.data as { showInGenerate?: boolean }).showInGenerate === true,
   )
 
@@ -596,6 +683,7 @@ function EmbeddedCanvas({ workflow, allExtensions }: {
               {node.type === 'imageNode' && <ImageParamRow nodeId={node.id} nodes={nodes} onPatch={patchNode} pasteTarget={node.id === pasteTargetId} />}
               {node.type === 'textNode'  && <TextParamRow  nodeId={node.id} nodes={nodes} onPatch={patchNode} />}
               {node.type === 'meshNode'  && <MeshParamRow  nodeId={node.id} nodes={nodes} onPatch={patchNode} />}
+              {node.type === 'videoNode' && <VideoParamRow nodeId={node.id} nodes={nodes} onPatch={patchNode} />}
               {node.type === 'waitNode'  && <WaitParamRow  nodeId={node.id} />}
               {node.type === 'extensionNode' && (() => {
                 const ext = getWorkflowExtension(node.data.extensionId ?? '', allExtensions)
@@ -638,6 +726,7 @@ function EmbeddedCanvas({ workflow, allExtensions }: {
             <span className="text-[10px] text-amber-300 font-medium">{firstPreflightIssue}</span>
           </div>
         )}
+        {resultVideo && !isRunning && <VideoResult source={resultVideo} />}
         {isRunning ? (
           <button onClick={() => cancel()}
             className="w-full py-2.5 rounded-lg text-sm font-semibold bg-red-600 hover:bg-red-700 text-white transition-colors">
@@ -646,7 +735,7 @@ function EmbeddedCanvas({ workflow, allExtensions }: {
         ) : (
           <button onClick={handleGenerate} disabled={Boolean(firstPreflightIssue)}
             className="w-full py-2.5 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-dark disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors">
-            Generate 3D Model
+            {makesVideo ? 'Run Workflow' : 'Generate 3D Model'}
           </button>
         )}
       </div>

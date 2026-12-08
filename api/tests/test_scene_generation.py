@@ -58,7 +58,7 @@ class SceneGenerationTests(unittest.TestCase):
         self.assertFalse(self.registry.switched)
 
     def test_generic_route_rejects_unsupported_kind_and_model_mismatch(self):
-        for kind in ("video", "capture", "image"):
+        for kind in ("capture", "image", "audio"):
             with self.subTest(kind=kind), self.assertRaises(ValidationError):
                 GenerateFromArtifactRequest(
                     input_kind=kind, input_path="Workflows/room", model_id="demo/scene")

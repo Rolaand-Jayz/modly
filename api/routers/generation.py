@@ -22,6 +22,7 @@ from services.weight_integrity import IncompleteModelWeightsError
 from services.artifact_input import (
     RESERVED_ARTIFACT_PARAMS,
     TypedArtifactInput,
+    artifact_path_param,
     validate_artifact_input,
 )
 
@@ -226,7 +227,7 @@ async def generate_from_artifact(
         job_id, request.model_id, {request.input_kind: request.input_path}, params, collection,
         parent_run_id,
     )
-    params["scene_manifest_path"] = str(artifact.path)
+    params[artifact_path_param(artifact.kind)] = str(artifact.path)
     _purge_old_jobs()
     _jobs[job_id] = JobStatus(job_id=job_id, status="pending", progress=0)
     _cancel_events[job_id] = threading.Event()
@@ -431,6 +432,9 @@ def _run_generation_impl(
                 output_path = validate_scene_input(registry.WORKSPACE_DIR, output_relative.as_posix())
             except (OSError, ValueError) as exc:
                 raise ValueError("Generated scene output is not a valid workspace scene") from exc
+        elif output_kind == "video":
+            from services.video_input import validate_video_output
+            output_path = validate_video_output(registry.WORKSPACE_DIR, output_path)
 
         job.status   = "done"
         job.progress = 100

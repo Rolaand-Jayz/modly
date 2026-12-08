@@ -7,13 +7,14 @@ import { useWorkflowRunStore } from '../workflowRunStore'
 // For Each — an iterator source. It walks a folder alphabetically and emits one
 // file per loop pass; every node wired downstream re-runs for each file. Runs to
 // completion unless the user hits Stop, with an optional Pause (then Continue →
-// next file / Retry → same file). A dropdown picks what it emits: image / text / mesh.
-type Mode = 'image' | 'text' | 'mesh'
+// next file / Retry → same file). A dropdown picks what it emits: image / text / mesh / video.
+type Mode = 'image' | 'text' | 'mesh' | 'video'
 
 const MODES: Record<Mode, { title: string; color: string; hint: string }> = {
   image: { title: 'For Each Image', color: '#38bdf8', hint: 'images' },
   text:  { title: 'For Each Text',  color: '#fbbf24', hint: 'text files' },
   mesh:  { title: 'For Each Mesh',  color: '#a78bfa', hint: 'meshes' },
+  video: { title: 'For Each Video', color: '#fb923c', hint: 'videos' },
 }
 
 export default function ForEachNode({ id, data, selected }: { id: string; data: WFNodeData; selected?: boolean }) {
@@ -89,6 +90,7 @@ export default function ForEachNode({ id, data, selected }: { id: string; data: 
           <option value="image">Image</option>
           <option value="text">Text</option>
           <option value="mesh">Mesh</option>
+          <option value="video">Video</option>
         </select>
 
         <button

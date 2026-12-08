@@ -9,7 +9,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from . import birefnet, framing
 from .outputs import png_bytes, sanitize_stem, write_new_files
 from .requirements import BIREFNET_LITE, ONNXRUNTIME
-from .types import ImageOp, ImageOpContext, ImageOpExecutionError, ImageOpInputError, ImageOpResult
+from .types import AgentTool, ImageOp, ImageOpContext, ImageOpExecutionError, ImageOpInputError, ImageOpResult
 
 
 def load_image(path: Path) -> Image.Image:
@@ -95,6 +95,13 @@ REMOVE_BACKGROUND = ImageOp(
     ),
     fn=remove_background,
     requirements=(ONNXRUNTIME, BIREFNET_LITE),
+    agent=AgentTool(
+        description=(
+            "Cut the subject out of an image: writes a new PNG with a transparent background. "
+            "Needs a one-time download the first time it runs."
+        ),
+        params={"edge_threshold": "Edge hardness, 0 keeps soft edges such as hair"},
+    ),
 )
 
 
@@ -134,6 +141,15 @@ CROP = ImageOp(
         _edge_param("bottom", "Bottom %"),
     ),
     fn=crop,
+    agent=AgentTool(
+        description="Cut a percentage off the edges of an image and write the result as a new PNG.",
+        params={
+            "left": "Percent cut off the left edge",
+            "top": "Percent cut off the top edge",
+            "right": "Percent cut off the right edge",
+            "bottom": "Percent cut off the bottom edge",
+        },
+    ),
 )
 
 
@@ -182,6 +198,13 @@ AUTO_FRAME = ImageOp(
         },
     ),
     fn=auto_frame,
+    agent=AgentTool(
+        description=(
+            "Centre the subject of a transparent-background image in a square, ready for 3D generation. "
+            "Run image_remove_background first when the image still has a background."
+        ),
+        params={"margin": "Empty space around the subject, percent of the square", "size": "Side of the square in pixels"},
+    ),
 )
 
 BUILTIN_IMAGE_OPS = (CROP, REMOVE_BACKGROUND, AUTO_FRAME)

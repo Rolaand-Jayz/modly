@@ -1,0 +1,76 @@
+{
+  "id": "video-tools",
+  "name": "Video Tools",
+  "type": "process",
+  "entry": "processor.py",
+  "version": "1.0.0",
+  "author": "Modly",
+  "description": "Stabilize shaky video and create smooth in-between frames, with FFmpeg. Needs FFmpeg installed; no model download.",
+  "nodes": [
+    {
+      "id": "stabilize",
+      "name": "Stabilize Video",
+      "description": "Removes camera shake (two-pass vid.stab).",
+      "input": "video",
+      "output": "video",
+      "params_schema": [
+        {
+          "id": "smoothing",
+          "label": "Smoothing",
+          "type": "int",
+          "default": 15,
+          "min": 1,
+          "max": 100,
+          "tooltip": "How many frames the camera path is averaged over. Higher is steadier and crops more."
+        },
+        {
+          "id": "shakiness",
+          "label": "Shakiness",
+          "type": "int",
+          "default": 5,
+          "min": 1,
+          "max": 10,
+          "tooltip": "How shaky the source is. Higher looks for bigger movements and takes longer."
+        },
+        {
+          "id": "zoom",
+          "label": "Zoom (%)",
+          "type": "float",
+          "default": 0.0,
+          "min": 0.0,
+          "max": 20.0,
+          "tooltip": "Extra zoom to hide the moving borders. 0 lets the filter pick the smallest zoom that works."
+        }
+      ]
+    },
+    {
+      "id": "smooth_fps",
+      "name": "Smooth Frame Rate",
+      "description": "Raises the frame rate by creating new in-between frames from motion (runs on the CPU, slow).",
+      "input": "video",
+      "output": "video",
+      "params_schema": [
+        {
+          "id": "fps",
+          "label": "Frames per second",
+          "type": "float",
+          "default": 60.0,
+          "min": 2.0,
+          "max": 240.0,
+          "tooltip": "Frame rate of the result."
+        },
+        {
+          "id": "method",
+          "label": "Method",
+          "type": "select",
+          "default": "motion",
+          "options": [
+            { "value": "motion", "label": "Motion (sharp, slow)" },
+            { "value": "blend", "label": "Blend (soft, fast)" }
+          ],
+          "tooltip": "Motion estimates how things move between frames. Blend cross-fades neighbouring frames."
+        }
+      ]
+    }
+  ]
+}

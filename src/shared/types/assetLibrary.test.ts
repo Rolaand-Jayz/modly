@@ -24,10 +24,11 @@ test('declares capability-first asset taxonomy without extension categories', ()
     'landmarks-sidecar',
     'generated-world',
     'scene-manifest',
+    'video',
   ])
   assert.deepEqual(ASSET_ENTRY_STATES, ['ready', 'unknown-metadata', 'unsupported', 'unsafe'])
-  assert.deepEqual(ASSET_LIBRARY_PREVIEW_KINDS, ['3d-model', 'text', 'binary', 'none'])
-  assert.deepEqual(ASSET_LIBRARY_SOURCE_SCOPES, ['workflows', 'exports'])
+  assert.deepEqual(ASSET_LIBRARY_PREVIEW_KINDS, ['3d-model', 'video', 'text', 'binary', 'none'])
+  assert.deepEqual(ASSET_LIBRARY_SOURCE_SCOPES, ['workflows', 'exports', 'videos', 'inputs'])
   assert.deepEqual(ASSET_LIBRARY_MANIFEST_CAPABILITIES, ['generated-world', 'scene-manifest'])
   assert.equal((ASSET_CAPABILITIES as readonly string[]).includes('glb'), false)
   assert.equal((ASSET_CAPABILITIES as readonly string[]).includes('splat'), false)

@@ -57,7 +57,7 @@ test('filters by capability, source scope and search together', () => {
 })
 
 test('filter options count what each choice would show', () => {
-  assert.deepEqual(libraryScopeOptions(ENTRIES).map((o) => [o.value, o.count]), [['all', 4], ['workflows', 3], ['exports', 1]])
+  assert.deepEqual(libraryScopeOptions(ENTRIES).map((o) => [o.value, o.count]), [['all', 4], ['workflows', 3], ['exports', 1], ['videos', 0], ['inputs', 0]])
   assert.deepEqual(libraryCapabilityOptions(ENTRIES).map((o) => [o.value, o.count]), [['all', 4], ['mesh', 3], ['rigged-mesh', 1]])
   assert.equal(capabilityLabel('rigged-mesh'), 'Rigged mesh')
   assert.equal(capabilityLabel(undefined), 'Asset')

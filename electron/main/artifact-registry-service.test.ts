@@ -240,3 +240,49 @@ test('registers workspace library IPC handlers with structured results', async (
   assert.equal(typeof (result as { success?: unknown }).success, 'boolean')
   assert.equal((result as { success: boolean, error?: { code: string } }).error?.code, 'unsafe-path')
 })
+
+test('classifies videos as playable library assets that Generate does not open', () => {
+  for (const name of ['clip.mp4', 'clip.MOV', 'clip.webm', 'clip.mkv', 'clip.m4v']) {
+    const classified = classifyAssetLibraryCandidate({ workspacePath: `Videos/${name}` })
+    assert.equal(classified.capability, 'video', name)
+    assert.equal(classified.state, 'ready', name)
+    assert.equal(classified.previewKind, 'video', name)
+    assert.equal(classified.openable, false, name)
+    assert.match(classified.nonOpenableReason ?? '', /Videos play in the Library/)
+  }
+  assert.notEqual(classifyAssetLibraryCandidate({ workspacePath: 'Videos/clip.gif' }).capability, 'video')
+})
+
+test('lists videos from the Videos and Inputs roots with their own scopes', () => withWorkspace(async (workspaceDir) => {
+  for (const folder of ['Videos/frames-run', 'Inputs', 'Workflows/run', 'Elsewhere']) {
+    await mkdir(path.join(workspaceDir, folder), { recursive: true })
+  }
+  await writeFile(path.join(workspaceDir, 'Videos/frames-run/rebuilt.mp4'), 'video')
+  await writeFile(path.join(workspaceDir, 'Inputs/source.mov'), 'video')
+  await writeFile(path.join(workspaceDir, 'Workflows/run/stable.webm'), 'video')
+  await writeFile(path.join(workspaceDir, 'Elsewhere/hidden.mp4'), 'video')
+
+  const result = await listWorkspaceAssetLibrary({ workspaceDir })
+  assert.equal(result.success, true)
+  const videos = result.success ? result.entries.filter((entry) => entry.capability === 'video') : []
+  assert.deepEqual(videos.map((entry) => [entry.workspacePath, entry.sourceScope]), [
+    ['Inputs/source.mov', 'inputs'],
+    ['Videos/frames-run/rebuilt.mp4', 'videos'],
+    ['Workflows/run/stable.webm', 'workflows'],
+  ])
+  assert.equal(normalizeWorkspaceAssetPath(workspaceDir, 'Videos/frames-run/rebuilt.mp4').workspacePath, 'Videos/frames-run/rebuilt.mp4')
+  assert.equal(normalizeWorkspaceAssetPath(workspaceDir, 'Inputs/source.mov').workspacePath, 'Inputs/source.mov')
+  assert.throws(() => normalizeWorkspaceAssetPath(workspaceDir, 'Elsewhere/hidden.mp4'), /allowed workspace library roots/i)
+}))
+
+test('a video preview reports its size instead of loading the file, and Generate refuses to open it', () => withWorkspace(async (workspaceDir) => {
+  await mkdir(path.join(workspaceDir, 'Videos'), { recursive: true })
+  await writeFile(path.join(workspaceDir, 'Videos/clip.mp4'), 'twelve bytes')
+
+  const read = await readWorkspaceAssetLibraryEntry({ workspaceDir, workspacePath: 'Videos/clip.mp4' })
+  assert.equal(read.success, true)
+  assert.deepEqual(read.success && read.preview, { kind: 'video', byteLength: 12 })
+  const opened = await openWorkspaceAssetLibraryEntry({ workspaceDir, workspacePath: 'Videos/clip.mp4' })
+  assert.equal(opened.success, false)
+  assert.equal(!opened.success && opened.error.code, 'not-openable')
+}))

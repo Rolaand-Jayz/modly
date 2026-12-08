@@ -19,6 +19,7 @@ const HANDLE_COLOR: Record<string, string> = {
   mesh:  '#a78bfa',
   text:  '#fbbf24',
   scene: '#f472b6',
+  video: '#fb923c',
 }
 
 const TAG_CLS: Record<string, string> = {
@@ -27,6 +28,7 @@ const TAG_CLS: Record<string, string> = {
   mesh:  'border-violet-500/30 bg-violet-500/10 text-violet-400',
   text:  'border-amber-500/30 bg-amber-500/10 text-amber-400',
   scene: 'border-pink-500/30 bg-pink-500/10 text-pink-400',
+  video: 'border-orange-500/30 bg-orange-500/10 text-orange-400',
 }
 
 // ─── Param control ────────────────────────────────────────────────────────────

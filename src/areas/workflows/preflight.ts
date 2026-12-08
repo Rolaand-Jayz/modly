@@ -3,7 +3,7 @@ import { getWorkflowExtension, type WorkflowExtension } from './mockExtensions'
 import { hasUnsupportedSceneShape } from './sceneShape'
 import { isPassthrough, isBranchConsumer, resolveDataSource, nearestUpstreamWaits } from './nodeBehaviors'
 
-type DataType = 'image' | 'text' | 'mesh' | 'audio' | 'scene'
+type DataType = 'image' | 'text' | 'mesh' | 'audio' | 'scene' | 'video'
 
 export interface WorkflowPreflightIssue {
   key: string
@@ -16,12 +16,14 @@ function nodeLabel(node: WFNode, allExtensions: WorkflowExtension[]): string {
   if (node.type === 'textNode') return 'Text'
   if (node.type === 'meshNode') return 'Load 3D Mesh'
   if (node.type === 'sceneNode') return 'Load Scene'
+  if (node.type === 'videoNode') return 'Load Video'
+  if (node.type === 'videoPreviewNode') return 'Preview Video'
   if (node.type === 'outputNode') return 'Add to Scene'
   if (node.type === 'previewNode') return 'Preview Views'
   if (node.type === 'imagePreviewNode') return 'Preview Image'
   if (node.type === 'forEachNode') {
     const mode = (node.data.params?.mode as string) ?? 'image'
-    return mode === 'text' ? 'For Each Text' : mode === 'mesh' ? 'For Each Mesh' : 'For Each Image'
+    return mode === 'text' ? 'For Each Text' : mode === 'mesh' ? 'For Each Mesh' : mode === 'video' ? 'For Each Video' : 'For Each Image'
   }
   if (node.type === 'extensionNode') {
     return getWorkflowExtension(node.data.extensionId ?? '', allExtensions)?.name ?? 'Extension'
@@ -44,11 +46,12 @@ function getNodeOutputType(node: WFNode, allExtensions: WorkflowExtension[]): Da
   if (node.type === 'textNode') return 'text'
   if (node.type === 'meshNode' || node.type === 'outputNode') return 'mesh'
   if (node.type === 'sceneNode') return 'scene'
+  if (node.type === 'videoNode') return 'video'
   if (node.type === 'previewNode') return 'image'
   if (node.type === 'imagePreviewNode') return 'image'
   if (node.type === 'forEachNode') {
     const mode = (node.data.params?.mode as DataType | undefined) ?? 'image'
-    return mode === 'text' || mode === 'mesh' ? mode : 'image'
+    return mode === 'text' || mode === 'mesh' || mode === 'video' ? mode : 'image'
   }
   if (node.type === 'extensionNode') {
     return getWorkflowExtension(node.data.extensionId ?? '', allExtensions)?.output
@@ -96,6 +99,25 @@ export function validateWorkflowPreflight(
       })
     }
 
+    if (node.type === 'videoNode' && !((node.data.params?.filePath as string | undefined)?.trim())) {
+      pushIssue(issues, {
+        key: `${node.id}:video-missing`, nodeId: node.id,
+        message: 'Load Video needs a video file selected.',
+      })
+    }
+
+    if (node.type === 'videoPreviewNode') {
+      for (const edge of workflow.edges.filter((candidate) => candidate.target === node.id)) {
+        const sourceType = outputTypes.get(edge.source)
+        const sourceNode = nodeMap.get(edge.source)
+        if (!sourceNode || !sourceType || sourceType === 'video') continue
+        pushIssue(issues, {
+          key: `${node.id}:type:${edge.id}`, nodeId: node.id,
+          message: `Preview Video expects video, but ${nodeLabel(sourceNode, allExtensions)} outputs ${formatType(sourceType)}.`,
+        })
+      }
+    }
+
     if (node.type === 'sceneNode' && !((node.data.params?.manifestPath as string | undefined)?.trim())) {
       pushIssue(issues, {
         key: `${node.id}:scene-invalid`, nodeId: node.id,
@@ -132,7 +154,7 @@ export function validateWorkflowPreflight(
       pushIssue(issues, {
         key: `${node.id}:unsupported-scene-shape`,
         nodeId: node.id,
-        message: `${ext.name} uses an unsupported scene input or output declaration.`,
+        message: `${ext.name} uses an unsupported scene or video input or output declaration.`,
       })
       continue
     }

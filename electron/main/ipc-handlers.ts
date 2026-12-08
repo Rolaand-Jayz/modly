@@ -100,6 +100,7 @@ import { registerWorkspaceAssetLibraryIpcHandlers } from './artifact-registry-se
 import { getThumbnailsDir } from './asset-thumbnail-protocol'
 import { registerAssetThumbnailIpcHandlers, removeThumbnails } from './asset-thumbnail-cache'
 import { registerWorkspaceImageIpcHandlers } from './workspace-images'
+import { VIDEO_EXTENSIONS, importVideoIntoWorkspace } from './workspace-videos'
 import { setAutoUpdateCheck, updatesSupported } from './updater'
 import { ModelWeightOperations } from './model-weight-operations'
 import { readLocalFileBase64 } from './bounded-file-reader'
@@ -390,7 +391,7 @@ export function setupIpcHandlers(pythonBridge: PythonBridge, getWindow: WindowGe
         noLink: true,
         title: 'Modly',
         message: use === 'list'
-          ? 'Allow Modly to open the images and text files in this folder?'
+          ? 'Allow Modly to open the images, videos, meshes and text files in this folder?'
           : 'Allow Modly to open this file?',
         detail: `${filePath}\n\n${use === 'list' ? 'Its subfolders stay closed. ' : ''}You have not picked it in Modly before, for example because it comes from a saved workflow. Allow it only if you recognize it.`,
       }
@@ -440,6 +441,25 @@ export function setupIpcHandlers(pythonBridge: PythonBridge, getWindow: WindowGe
     if (result.canceled) return null
     fileAccess.grant(result.filePaths[0], 'file')
     return result.filePaths[0]
+  })
+
+  // A video from outside the workspace is copied into <workspace>/Inputs: video
+  // travels between nodes as a workspace path and is previewed from /workspace/.
+  ipcMain.handle('fs:selectVideoFile', async () => {
+    const win = getWindow()
+    if (!win) return null
+
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Select a video file',
+      filters: [{ name: 'Video', extensions: [...VIDEO_EXTENSIONS] }],
+      properties: ['openFile']
+    })
+
+    if (result.canceled) return null
+    const { workspaceDir } = getSettings(app.getPath('userData'))
+    const workspacePath = await importVideoIntoWorkspace(result.filePaths[0], workspaceDir)
+    fileAccess.grant(workspacePath, 'file')
+    return workspacePath
   })
 
   ipcMain.handle('fs:saveModel', async (_, defaultName: string) => {

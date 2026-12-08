@@ -4,6 +4,7 @@ import axios, { AxiosInstance } from 'axios'
 import { useAppStore } from '@shared/stores/appStore'
 import { getWorkflowExtension } from './mockExtensions'
 import { hasUnsupportedSceneShape } from './sceneShape'
+import { VIDEO_EXTENSIONS, workspaceRelativePath } from './videoUrl'
 import { showCompletionNotification, showRunErrorNotification } from '@shared/utils/notification'
 import type { WorkflowExtension } from './mockExtensions'
 import type { Workflow, WFNode, WFEdge } from '@shared/types/electron.d'
@@ -100,19 +101,22 @@ function isSceneMeshOutput(output: NodeOutput | undefined): output is NodeOutput
   return output?.outputType === 'mesh' && typeof output.filePath === 'string'
 }
 
-// ─── For Each iterator (image / text / mesh) ───────────────────────────────────
+// ─── For Each iterator (image / text / mesh / video) ───────────────────────────────────
 // A "For Each" node walks a folder alphabetically and emits one file per loop
 // iteration. Its loop body = the executable nodes reachable downstream, which
 // re-run for every file. The `mode` param picks what it emits and which files it
 // matches.
 
-const FOR_EACH_MODES: Record<string, { exts: string[]; outputType: 'image' | 'text' | 'mesh' }> = {
+type ForEachOutputType = 'image' | 'text' | 'mesh' | 'video'
+
+const FOR_EACH_MODES: Record<string, { exts: string[]; outputType: ForEachOutputType }> = {
   image: { exts: ['png', 'jpg', 'jpeg', 'webp'],              outputType: 'image' },
   text:  { exts: ['txt', 'md', 'prompt'],                     outputType: 'text'  },
   mesh:  { exts: ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'], outputType: 'mesh'  },
+  video: { exts: [...VIDEO_EXTENSIONS],                       outputType: 'video' },
 }
 
-function iteratorConfig(node: WFNode): { exts: string[]; outputType: 'image' | 'text' | 'mesh' } {
+function iteratorConfig(node: WFNode): { exts: string[]; outputType: ForEachOutputType } {
   return FOR_EACH_MODES[(node.data.params?.mode as string) ?? 'image'] ?? FOR_EACH_MODES.image
 }
 
@@ -355,7 +359,7 @@ async function executeExtensionNode(
 
   const ext = getWorkflowExtension(node.data.extensionId ?? '', allExtensions)
   if (ext && hasUnsupportedSceneShape(ext)) {
-    throw new Error(`${ext.name} uses an unsupported scene input or output declaration`)
+    throw new Error(`${ext.name} uses an unsupported scene or video input or output declaration`)
   }
   // Freshest params at the moment the node starts (so loop iterations / Retry pick
   // up edits made while paused, not the values captured at run start).
@@ -370,6 +374,7 @@ async function executeExtensionNode(
   let nodeInputText:     string | undefined
   let nodeInputMeshPath: string | undefined
   let nodeInputScenePath: string | undefined
+  let nodeInputVideoPath: string | undefined
   // Per-slot texts for multi-text-input nodes (e.g. positive/negative prompts).
   // Indexed by target handle: input-0 → texts[0], input-1 → texts[1].
   const nodeInputTexts: (string | undefined)[] = []
@@ -410,6 +415,7 @@ async function executeExtensionNode(
       if (src?.filePath !== undefined) nodeInputPath = src.filePath
       if (src?.text !== undefined && src.text.trim().length > 0) nodeInputText = src.text
       if (src?.outputType === 'scene') nodeInputScenePath = src.filePath
+      if (src?.outputType === 'video') nodeInputVideoPath = src.filePath
     }
   }
 
@@ -418,15 +424,19 @@ async function executeExtensionNode(
   if (isModelNode) {
     const isSceneInput = ext?.inputs ? ext.inputs.includes('scene') : ext?.input === 'scene'
     const isTextInput = ext?.inputs ? ext.inputs.every((i) => i === 'text') : ext?.input === 'text'
+    // A video model reads its input as a workspace path, like a scene model.
+    const isVideoInput = !ext?.inputs && ext?.input === 'video'
+    const isArtifactInput = isSceneInput || isVideoInput
     if (isSceneInput && !nodeInputScenePath) throw new Error(`${ext?.name ?? 'Model'} needs an incoming scene connection`)
-    const activeImagePath = (isTextInput || isSceneInput) ? undefined : (nodeInputPath ?? selectedImagePath)
-    if (!isTextInput && !isSceneInput && !selectedImageData && (!activeImagePath || activeImagePath.trim().length === 0)) {
+    if (isVideoInput && !nodeInputVideoPath) throw new Error(`${ext?.name ?? 'Model'} needs an incoming video connection`)
+    const activeImagePath = (isTextInput || isArtifactInput) ? undefined : (nodeInputPath ?? selectedImagePath)
+    if (!isTextInput && !isArtifactInput && !selectedImageData && (!activeImagePath || activeImagePath.trim().length === 0)) {
       throw new Error('No input image selected for model node')
     }
 
     let blob: Blob
     let fname: string
-    if (isTextInput || isSceneInput || (selectedImageData && nodeInputPath === undefined)) {
+    if (isTextInput || isArtifactInput || (selectedImageData && nodeInputPath === undefined)) {
       const base64 = selectedImageData && nodeInputPath === undefined
         ? selectedImageData
         : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' // 1x1 transparent PNG
@@ -468,6 +478,19 @@ async function executeExtensionNode(
         : normalized.replace(/^\/workspace\//, '')
       submission = await client.post('/generate/from-artifact', {
         input_kind: 'scene', input_path: inputPath,
+        model_id: node.data.extensionId ?? '', collection: 'Workflows',
+        params: { ...effectiveParams, ...extraParams },
+        parent_run_id: _record.current?.id ?? null,
+      })
+    } else if (isVideoInput) {
+      const inputPath = nodeInputVideoPath!.startsWith('/workspace/')
+        ? nodeInputVideoPath!.slice('/workspace/'.length)
+        : workspaceRelativePath(nodeInputVideoPath!, workspaceDir)
+      if (!inputPath) {
+        throw new Error(`${ext?.name ?? 'Model'} needs a video inside the workspace folder. Load it with a Load Video node.`)
+      }
+      submission = await client.post('/generate/from-artifact', {
+        input_kind: 'video', input_path: inputPath,
         model_id: node.data.extensionId ?? '', collection: 'Workflows',
         params: { ...effectiveParams, ...extraParams },
         parent_run_id: _record.current?.id ?? null,
@@ -516,6 +539,7 @@ async function executeExtensionNode(
     if (ext?.input === 'mesh'  && !nodeInputPath) throw new Error(`${ext.name} needs an incoming mesh connection`)
     if (ext?.input === 'image' && !nodeInputPath) throw new Error(`${ext.name} needs an incoming image connection`)
     if (ext?.input === 'audio' && !nodeInputPath) throw new Error(`${ext.name} needs an incoming audio connection`)
+    if (ext?.input === 'video' && !nodeInputPath) throw new Error(`${ext.name} needs an incoming video connection`)
     if (ext?.input === 'text'  && !nodeInputText) throw new Error(`${ext.name} needs an incoming text connection`)
 
     const parts  = (node.data.extensionId ?? '').split('/')
@@ -612,6 +636,8 @@ interface WorkflowRunStore {
   activeNodeId:     string | null
   activeWorkflowId: string | null
   nodeImageOutputs: Record<string, string>
+  /** nodeId → `/workspace/...` URL of the video it produced in the latest run */
+  nodeVideoOutputs: Record<string, string>
   waitStates:       Record<string, WaitState>
   runningBranchId:  string | null
   /** whileId → current iteration / total (total null = manual/unbounded) */
@@ -638,10 +664,10 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
     set((s) => ({ runState: updater(s.runState) }))
   }
 
-  const collectImageOutputs = (ctx: RunContext): Record<string, string> => {
+  const collectOutputs = (ctx: RunContext, outputType: 'image' | 'video'): Record<string, string> => {
     const out: Record<string, string> = {}
     for (const [nodeId, o] of ctx.nodeOutputs) {
-      if (o.outputType === 'image' && o.filePath) {
+      if (o.outputType === outputType && o.filePath) {
         const norm = o.filePath.replace(/\\/g, '/')
         if (norm.startsWith(ctx.workspaceDir)) {
           out[nodeId] = `/workspace/${norm.slice(ctx.workspaceDir.length).replace(/^\//, '')}`
@@ -650,6 +676,8 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
     }
     return out
   }
+  const collectImageOutputs = (ctx: RunContext): Record<string, string> => collectOutputs(ctx, 'image')
+  const collectVideoOutputs = (ctx: RunContext): Record<string, string> => collectOutputs(ctx, 'video')
 
   const finalize = (ctx: RunContext, finalWaitStates?: Record<string, WaitState>): void => {
     // Prefer the mesh of the last branch the user actually ran — it's already in the
@@ -669,7 +697,8 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
     if (!outputUrl) {
       for (const [, o] of ctx.nodeOutputs) {
         if (o.filePath) {
-          if (o.outputType === 'audio' || o.outputType === 'scene') {
+          // Only meshes go to the 3D viewer through outputUrl; other media are reported by path.
+          if (o.outputType === 'audio' || o.outputType === 'scene' || o.outputType === 'video') {
             outputPath = o.filePath
             continue
           }
@@ -687,6 +716,7 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
       pausedGroup:      [],
       waitStates:       finalWaitStates ?? s.waitStates,
       nodeImageOutputs: collectImageOutputs(ctx),
+      nodeVideoOutputs: collectVideoOutputs(ctx),
       runState: {
         status:        'done',
         blockIndex:    0,
@@ -708,6 +738,7 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
     activeNodeId:     null,
     activeWorkflowId: null,
     nodeImageOutputs: {},
+    nodeVideoOutputs: {},
     waitStates:       {},
     runningBranchId:  null,
     whileProgress:    {},
@@ -834,6 +865,7 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
       set({
         activeWorkflowId: workflow.id,
         nodeImageOutputs: {},
+        nodeVideoOutputs: {},
         // Top-level Waits are pending; nested Waits start blocked until their parent finishes.
         waitStates:       Object.fromEntries(waitIds.map((id) => [id, parentWait.get(id) ? 'blocked' as WaitState : 'pending' as WaitState])),
         runningBranchId:  null,
@@ -889,6 +921,10 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
               const fp = node.data.params?.filePath as string | undefined
               if (fp) nodeOutputs.set(node.id, { filePath: fp, outputType: 'mesh' })
             }
+          }
+          if (node.type === 'videoNode') {
+            const fp = node.data.params?.filePath as string | undefined
+            if (fp) nodeOutputs.set(node.id, { filePath: fp, outputType: 'video' })
           }
           if (node.type === 'sceneNode') {
             const manifestPath = node.data.params?.manifestPath as string | undefined
@@ -1156,14 +1192,14 @@ export const useWorkflowRunStore = create<WorkflowRunStore>((set, get) => {
         _activeJobId.current = null
       }
       _ctx.current = null
-      set({ runState: IDLE, activeNodeId: null, activeWorkflowId: null, nodeImageOutputs: {}, waitStates: {}, runningBranchId: null, whileProgress: {}, pausedGroup: [] })
+      set({ runState: IDLE, activeNodeId: null, activeWorkflowId: null, nodeImageOutputs: {}, nodeVideoOutputs: {}, waitStates: {}, runningBranchId: null, whileProgress: {}, pausedGroup: [] })
       useAppStore.getState().setCurrentJob(null)
     },
 
     reset() {
       finishRecord('cancelled')
       _ctx.current = null
-      set({ runState: IDLE, activeNodeId: null, activeWorkflowId: null, nodeImageOutputs: {}, waitStates: {}, runningBranchId: null, whileProgress: {}, pausedGroup: [] })
+      set({ runState: IDLE, activeNodeId: null, activeWorkflowId: null, nodeImageOutputs: {}, nodeVideoOutputs: {}, waitStates: {}, runningBranchId: null, whileProgress: {}, pausedGroup: [] })
     },
 
     continueWhile() {

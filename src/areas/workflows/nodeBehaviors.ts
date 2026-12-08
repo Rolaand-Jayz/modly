@@ -27,6 +27,7 @@ const BEHAVIORS: Record<string, NodeBehavior> = {
   outputNode:       { sceneOutput: true, branchConsumer: true },
   extensionNode:    { branchConsumer: true },
   imagePreviewNode: { passthrough: true },
+  videoPreviewNode: { passthrough: true },
 }
 
 export const isPassthrough    = (type: string | undefined): boolean => !!type && !!BEHAVIORS[type]?.passthrough

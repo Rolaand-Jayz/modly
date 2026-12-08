@@ -18,12 +18,14 @@ import { findCachedThumbnailUrl, pruneThumbnails } from './asset-thumbnail-cache
 
 const WINDOWS_ABSOLUTE_PATH = /^[a-zA-Z]:[\\/]/
 const ENCODED_ESCAPE_PATTERN = /%2e|%2f|%5c/i
-const ALLOWED_ROOTS = ['Workflows', 'Exports'] as const
+// Videos/ holds what the video operations write; Inputs/ holds files imported for a Load node.
+const ALLOWED_ROOTS = ['Workflows', 'Exports', 'Videos', 'Inputs'] as const
 const SKIPPED_DIRS = new Set(['tmp', 'temp', 'cache'])
 const INTERNAL_SUFFIXES = ['.artifact.json', '.rigmeta.json'] as const
 const TEXT_EXTENSIONS = new Set(['json', 'txt', 'md'])
 const INTRINSIC_MOTION_EXTENSIONS = new Set(['bvh', 'npz'])
 const MESH_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'splat'])
+const VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'webm', 'mkv', 'm4v'])
 
 export interface AssetLibraryClassificationCandidate {
   workspacePath: string
@@ -116,7 +118,10 @@ function isGlbOrGltf(workspacePath: string): boolean {
 }
 
 function sourceScopeFor(workspacePath: string): AssetLibrarySourceScope {
-  return workspacePath.startsWith('Exports/') ? 'exports' : 'workflows'
+  if (workspacePath.startsWith('Exports/')) return 'exports'
+  if (workspacePath.startsWith('Videos/')) return 'videos'
+  if (workspacePath.startsWith('Inputs/')) return 'inputs'
+  return 'workflows'
 }
 
 export function classifyAssetLibraryCandidate(candidate: AssetLibraryClassificationCandidate): AssetLibraryClassification {
@@ -136,6 +141,9 @@ export function classifyAssetLibraryCandidate(candidate: AssetLibraryClassificat
   }
   if (extension === 'glb' || extension === 'gltf') {
     return { capability: candidate.hasRigMetadata ? 'rigged-mesh' : 'mesh', state: 'ready', previewKind: '3d-model', openable: true }
+  }
+  if (VIDEO_EXTENSIONS.has(extension)) {
+    return { capability: 'video', state: 'ready', previewKind: 'video', openable: false, nonOpenableReason: 'Videos play in the Library and run in workflows; Generate opens meshes.' }
   }
   if (MESH_EXTENSIONS.has(extension)) {
     return { capability: 'mesh', state: 'ready', previewKind: 'binary', openable: false, nonOpenableReason: `.${extension} workspace assets are list-only in this release.` }
@@ -296,6 +304,7 @@ export async function listWorkspaceAssetLibrary(request: WorkspaceAssetLibraryRe
 async function previewEntry(absolutePath: string, entry: AssetLibraryEntry): Promise<AssetLibraryPreviewPayload> {
   if (entry.previewKind === '3d-model') return { kind: '3d-model', viewerKind: extensionOf(entry.workspacePath) as 'glb' | 'gltf' }
   const stats = await stat(absolutePath)
+  if (entry.previewKind === 'video') return { kind: 'video', byteLength: stats.size }
   if (entry.previewKind === 'text') {
     const maxBytes = 64 * 1024
     const content = await readFile(absolutePath, 'utf8')
